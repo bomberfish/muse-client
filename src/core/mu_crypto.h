@@ -40,6 +40,9 @@ void mu_hmac_buf(const mu_u8 *key, size_t key_len, const void *data, size_t n,
 void mu_noise_hkdf2(const mu_u8 ck[32], const mu_u8 *ikm, size_t ikm_len,
                     mu_u8 out1[32], mu_u8 out2[32]);
 
+/* SHA-1: WebSocket accept-key check only. */
+void mu_sha1_buf(const void *data, size_t n, mu_u8 out[20]);
+
 /* ---- AES-256-GCM ---------------------------------------------------- */
 typedef struct {
     mu_u8 rk[240]; /* expanded key, 15 round keys */

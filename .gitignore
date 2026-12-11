@@ -9,3 +9,4 @@ examples/cli/muse-cli
 .env
 *.token
 captures/
+*.dSYM/

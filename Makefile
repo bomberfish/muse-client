@@ -10,8 +10,9 @@ AR      = ar
 RANLIB  = ranlib
 ALLCFLAGS = $(STD) $(WARN) $(CFLAGS) -Iinclude
 
-CORE_OBJS = src/core/mu_sha256.o src/core/mu_aesgcm.o src/core/mu_x25519.o \
-            src/core/mu_noise.o
+CORE_OBJS = src/core/mu_sha256.o src/core/mu_sha1.o src/core/mu_aesgcm.o \
+            src/core/mu_x25519.o src/core/mu_noise.o src/core/mu_util.o \
+            src/core/mu_pb.o src/core/mu_proto.o src/core/mu_json.o
 
 LIB = libmuse.a
 
@@ -33,11 +34,19 @@ tests/test_crypto: tests/test_crypto.c $(CORE_OBJS)
 tests/test_noise: tests/test_noise.c $(CORE_OBJS)
 	$(CC) $(ALLCFLAGS) -o $@ tests/test_noise.c $(CORE_OBJS)
 
-TESTS = tests/test_crypto tests/test_noise
+tests/test_proto: tests/test_proto.c $(CORE_OBJS)
+	$(CC) $(ALLCFLAGS) -o $@ tests/test_proto.c $(CORE_OBJS)
+
+tests/test_json: tests/test_json.c $(CORE_OBJS)
+	$(CC) $(ALLCFLAGS) -o $@ tests/test_json.c $(CORE_OBJS)
+
+TESTS = tests/test_crypto tests/test_noise tests/test_proto tests/test_json
 
 check: $(TESTS)
 	./tests/test_crypto
 	./tests/test_noise
+	./tests/test_proto
+	./tests/test_json
 
 clean:
 	rm -f $(CORE_OBJS) $(LIB) $(TESTS)
