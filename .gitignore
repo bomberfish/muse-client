@@ -1,0 +1,11 @@
+*.o
+*.a
+tests/test_crypto
+tests/test_noise
+tests/test_proto
+tests/test_json
+examples/cli/muse-cli
+# never commit local credentials or captures
+.env
+*.token
+captures/
