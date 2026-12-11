@@ -10,7 +10,8 @@ AR      = ar
 RANLIB  = ranlib
 ALLCFLAGS = $(STD) $(WARN) $(CFLAGS) -Iinclude
 
-CORE_OBJS = src/core/mu_sha256.o src/core/mu_aesgcm.o src/core/mu_x25519.o
+CORE_OBJS = src/core/mu_sha256.o src/core/mu_aesgcm.o src/core/mu_x25519.o \
+            src/core/mu_noise.o
 
 LIB = libmuse.a
 
@@ -29,10 +30,16 @@ $(LIB): $(CORE_OBJS)
 tests/test_crypto: tests/test_crypto.c $(CORE_OBJS)
 	$(CC) $(ALLCFLAGS) -o $@ tests/test_crypto.c $(CORE_OBJS)
 
-check: tests/test_crypto
+tests/test_noise: tests/test_noise.c $(CORE_OBJS)
+	$(CC) $(ALLCFLAGS) -o $@ tests/test_noise.c $(CORE_OBJS)
+
+TESTS = tests/test_crypto tests/test_noise
+
+check: $(TESTS)
 	./tests/test_crypto
+	./tests/test_noise
 
 clean:
-	rm -f $(CORE_OBJS) $(LIB) tests/test_crypto
+	rm -f $(CORE_OBJS) $(LIB) $(TESTS)
 
 .PHONY: all check clean
