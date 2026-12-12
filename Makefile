@@ -58,7 +58,27 @@ check: $(TESTS)
 	./tests/test_ws
 	./tests/test_client
 
-clean:
-	rm -f $(CORE_OBJS) $(LIB) $(TESTS)
+# ---- optional POSIX backend + CLI example (needs mbedTLS 4.x) ----------
+# Not part of the portable core: C99 + POSIX, links mbedTLS.
+#   make cli MBEDTLS=/opt/homebrew/opt/mbedtls
+MBEDTLS   = /usr/local
+POSIX_STD = -std=c99 -pedantic
+POSIX_CFLAGS = $(POSIX_STD) $(WARN) $(CFLAGS) -Iinclude -Ibackends/posix \
+               -I$(MBEDTLS)/include
+MBEDTLS_LIBS = -L$(MBEDTLS)/lib -lmbedtls -lmbedx509 -ltfpsacrypto
 
-.PHONY: all check clean
+CLI = examples/cli/muse-cli
+
+backends/posix/muse_posix.o: backends/posix/muse_posix.c backends/posix/muse_posix.h
+	$(CC) $(POSIX_CFLAGS) -c backends/posix/muse_posix.c -o $@
+
+$(CLI): examples/cli/muse-cli.c backends/posix/muse_posix.o $(LIB)
+	$(CC) $(POSIX_CFLAGS) -o $@ examples/cli/muse-cli.c \
+	    backends/posix/muse_posix.o $(LIB) $(MBEDTLS_LIBS)
+
+cli: $(CLI)
+
+clean:
+	rm -f $(CORE_OBJS) $(LIB) $(TESTS) backends/posix/muse_posix.o $(CLI)
+
+.PHONY: all check clean cli
