@@ -13,7 +13,8 @@ ALLCFLAGS = $(STD) $(WARN) $(CFLAGS) -Iinclude
 CORE_OBJS = src/core/mu_sha256.o src/core/mu_sha1.o src/core/mu_aesgcm.o \
             src/core/mu_x25519.o src/core/mu_noise.o src/core/mu_util.o \
             src/core/mu_pb.o src/core/mu_proto.o src/core/mu_json.o \
-            src/core/mu_ws.o src/core/mu_client.o src/core/mu_chat.o
+            src/core/mu_ws.o src/core/mu_client.o src/core/mu_chat.o \
+            src/core/mu_http.o src/core/mu_auth.o
 
 LIB = libmuse.a
 
@@ -47,8 +48,11 @@ tests/test_ws: tests/test_ws.c $(CORE_OBJS)
 tests/test_client: tests/test_client.c tests/mock_gw.c tests/mock_gw.h $(CORE_OBJS)
 	$(CC) $(ALLCFLAGS) -o $@ tests/test_client.c tests/mock_gw.c $(CORE_OBJS)
 
+tests/test_auth: tests/test_auth.c $(CORE_OBJS)
+	$(CC) $(ALLCFLAGS) -o $@ tests/test_auth.c $(CORE_OBJS)
+
 TESTS = tests/test_crypto tests/test_noise tests/test_proto tests/test_json \
-        tests/test_ws tests/test_client
+        tests/test_ws tests/test_client tests/test_auth
 
 check: $(TESTS)
 	./tests/test_crypto
@@ -57,6 +61,7 @@ check: $(TESTS)
 	./tests/test_json
 	./tests/test_ws
 	./tests/test_client
+	./tests/test_auth
 
 # ---- optional POSIX backend + CLI example (needs mbedTLS 4.x) ----------
 # Not part of the portable core: C99 + POSIX, links mbedTLS.
