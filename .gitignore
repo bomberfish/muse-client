@@ -12,3 +12,6 @@ captures/
 *.dSYM/
 tests/test_ws
 tests/test_client
+# local handoff/status notes stay out of git
+docs/STATUS.md
+STATUS.md
