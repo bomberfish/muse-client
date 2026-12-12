@@ -1,0 +1,287 @@
+# muse-client
+
+A small, portable C client library for Muse (Meta's agent app, internally
+"Endo"/"Hatch"): chat now, voice later. The protocol was reverse
+engineered from the macOS app (see [docs/RECON.md](docs/RECON.md)).
+
+- **Core library:** ISO C89 with `-pedantic`, no platform headers, no
+  dependencies. It needs only `<string.h>`, `<stddef.h>`, `<limits.h>`
+  and `<stdlib.h>` (the last only for the default `malloc`/`free`, which
+  you can replace). All crypto is in-tree.
+- **No I/O in the core.** Sockets, TLS, randomness and the clock come
+  from callbacks that you, the embedder, provide.
+- **Optional POSIX backend** (`backends/posix`): TCP plus mbedTLS 4.x
+  for TLS, `/dev/urandom` and `CLOCK_MONOTONIC`. It is kept separate
+  from the core and is C99.
+- **CLI example** (`examples/cli/muse-cli`): send a message and stream
+  the reply, listen to the chat, or dump history.
+
+Status: chat works end to end against an in-process mock gateway
+(`make check`). TLS and the WebSocket upgrade to the real gateway have
+been exercised; a live chat test needs real VM credentials. Voice is
+milestone 3.
+
+## Build
+
+```sh
+make                 # libmuse.a (core only)
+make check           # unit tests + end-to-end tests against a mock gateway
+make cli MBEDTLS=/opt/homebrew/opt/mbedtls   # POSIX backend + muse-cli
+```
+
+You can override `CC`, `CFLAGS`, `AR` and `RANLIB`. The Makefile is
+plain POSIX make. On macOS with GNU binutils first in `PATH`, use
+`AR=/usr/bin/ar RANLIB=/usr/bin/ranlib`.
+
+Tested configurations, all with `-Wall -Wextra -Werror`:
+
+| compiler | flags | result |
+|---|---|---|
+| Apple clang (arm64) | `-std=c89 -pedantic -O2` | clean, all tests pass |
+| GCC 16 (arm64) | `-std=c89 -pedantic -O2` | clean, all tests pass |
+| clang + ASan/UBSan | `-std=c89 -O1 -fsanitize=address,undefined` | no findings |
+| macOS `leaks` | test_client | 0 leaks |
+
+## Using the CLI
+
+```sh
+export MUSE_VM_ID=...            # your VM id
+export MUSE_GATEWAY_TOKEN=...    # VM gateway token (short-lived)
+export MUSE_NOTARY_TOKEN=...     # optional
+./examples/cli/muse-cli send "hello"     # streams the reply to stdout
+./examples/cli/muse-cli listen           # follow the chat
+./examples/cli/muse-cli history 5        # raw JSON events
+```
+
+`-v` prints connection progress to stderr; `-v -v` also prints event
+names. The CLI never prints credentials. Ctrl-C during a reply sends
+`chat.cancel`.
+
+Other environment variables: `MUSE_GATEWAY_URL` (default
+`wss://hatch.metaaivm.com/v1/noise`), `MUSE_CA_FILE` (a PEM bundle;
+by default common system locations are tried) and `MUSE_TIMEZONE`
+(an IANA name sent with messages).
+
+The library does **not** log in to Meta and does not read the macOS
+Keychain. Obtaining a VM gateway token is the embedder's job (see
+"Credentials" below).
+
+## Protocol summary
+
+Full details, with confidence tags, are in [docs/RECON.md](docs/RECON.md).
+
+```
+TLS WebSocket   wss://hatch.metaaivm.com/v1/noise?vm_id=..&auth_token=..&app_id=..&request_id=..
+ Noise_XX_25519_AESGCM_SHA256      client is initiator, fresh static key per connection
+  NoiseTransportFrame              {chunk_id, index, total, payload}, <= 65489 B per chunk
+   ServiceRequest/ServiceResponse  {service, ServiceFrame}
+    ServiceFrame                   {stream_id, request | response | body_chunk | reset}
+     HTTP-like request             verb, path, headers, body (JSON)
+```
+
+- The ingress authenticates the WebSocket upgrade using the query string
+  and then relays opaque binary messages to the user's VM. Each binary
+  WebSocket message carries exactly one Noise message (at most 65535
+  bytes).
+- Handshake payloads:
+  - msg1 carries `{1: client_nonce[32]}`.
+  - msg2 carries the VM's attestation. Standard VMs send raw bytes.
+    Confidential VMs send an RV challenge protobuf with an attestation,
+    a state, a vm_nonce and a vm_proof.
+  - msg3 is empty for standard VMs. For confidential VMs it is
+    `{notary_token, client_proof}`, where client_proof is an
+    HMAC-SHA256 chain keyed from the RV key.
+- Streams are multiplexed over the channel. Stream ids start at 1 and
+  increase by one per request on a connection. Each request sends a request frame; the
+  server answers with a response head and then body chunks.
+- Chat endpoints (all on the daemon service, JSON):
+  - `POST /chat/subscribe`: NDJSON stream. The first line is the ack
+    (`{"subscribed":true}`); after that come
+    `{"type":"event","event":"delta.text_append",...}` records.
+  - `POST /chat/stream`: sends a user message. The ack is
+    `{message_id, reply_to_message_id, session_id}`; the reply itself
+    arrives on the subscription.
+  - `GET /chat/history?limit=N&transcript_mode=messages[&before_seq=S][&session_id=..]&max_bytes=4194304`.
+  - `POST /chat/cancel`.
+- Heartbeat: `POST /api/ping {"presence":"active"}` every 10 s. If no
+  reply arrives within 10 s, the client closes with WebSocket code 4002.
+
+## Design
+
+```
+include/muse/muse.h        public API (documented in the header)
+include/muse/muse_json.h   public allocation-free JSON reader
+src/core/                  the library (C89, no I/O)
+  mu_sha256 mu_sha1 mu_aesgcm mu_x25519   crypto
+  mu_noise                 Noise XX initiator, CipherState
+  mu_pb mu_proto           protobuf, chunking/reassembly, ServiceFrame
+  mu_ws                    URL parsing, HTTP upgrade, RFC 6455 framing
+  mu_client                connection state machine, streams, timers
+  mu_chat                  JSON calls, chat helpers
+  mu_json mu_util          JSON, buffers, encoders
+backends/posix/            optional: sockets + mbedTLS, urandom, clock
+examples/cli/              muse-cli
+tests/                     vectors (Node crypto, protoc) + mock gateway
+```
+
+**Event-driven core.** The client is a state machine:
+IDLE → CONNECTING → HANDSHAKE → READY → CLOSED. You can drive it in two
+ways:
+
+- `muse_poll(c, timeout)` calls your `recv` callback and then runs
+  timers;
+- or you push data yourself with `muse_feed()` and call `muse_tick()`
+  periodically. This suits event loops and cooperative systems.
+
+Everything is single-threaded. Callbacks run on the calling thread. From
+inside a callback you can start or cancel requests, but you cannot poll.
+
+**Transport kinds.**
+- `MUSE_TRANSPORT_STREAM`: you provide a reliable byte stream (usually
+  TLS). The library writes the HTTP/1.1 upgrade and does WebSocket
+  framing and masking, ping/pong, close and fragmentation itself.
+- `MUSE_TRANSPORT_WEBSOCKET`: your platform already has a WebSocket
+  (a browser, an OS API, an existing library). `send`/`recv` carry whole
+  binary messages. Your `connect` callback receives the full URL, which
+  contains credentials and must never be logged.
+
+**Memory.** The library makes a handful of small allocations, plus a
+64 KiB receive scratch buffer and a 64 KiB crypto scratch buffer per
+client. Large messages are reassembled on the heap, bounded by
+`max_message`, `max_body` and `max_record`. The defaults are 16 MiB,
+8 MiB and 4 MiB, matching the reference client; lower them on small
+machines. You can plug in your own allocator through `muse_platform`.
+
+**Secrets.** Buffers that held keys, credentials or plaintext are wiped
+before they are freed. The credential callback is called once per
+`muse_connect()`. The library builds the upgrade URL from the
+credentials, sends it, wipes it, and then calls your release callback.
+The notary token is kept only until the handshake finishes, and only
+for confidential VMs.
+
+## Embedding
+
+```c
+#include "muse/muse.h"
+
+static int my_creds(void *u, muse_credentials *c)
+{
+    c->vm_id = ...; c->gateway_token = ...; c->notary_token = NULL;
+    return 0;
+}
+
+muse_config cfg;
+muse_client *c;
+muse_config_init(&cfg);
+cfg.platform.random = my_csprng;      /* required */
+cfg.platform.now_ms = my_clock;       /* recommended: timeouts, heartbeat */
+cfg.transport.kind = MUSE_TRANSPORT_STREAM;
+cfg.transport.connect = my_tls_connect;  /* host, port, tls */
+cfg.transport.send = my_tls_send;
+cfg.transport.recv = my_tls_recv;        /* or NULL and use muse_feed() */
+cfg.transport.close = my_tls_close;
+cfg.get_credentials = my_creds;
+muse_client_new(&cfg, &c);
+muse_connect_wait(c, 20000);
+muse_chat_subscribe(c, &cursor, NULL, &handlers, user);
+muse_chat_send(c, "hello", NULL, on_ack, user);
+for (;;) muse_poll(c, 250);
+```
+
+See `examples/cli/muse-cli.c` for a complete program. The full API is
+documented in `include/muse/muse.h`. Lower-level access is available:
+`muse_request()` can send any verb and path in RAW, BUFFER or NDJSON
+mode, `muse_stream_write()` streams an upload, and `muse_call_json()`
+unwraps the `{ok,result}` envelope.
+
+What you need to provide on a new platform:
+
+1. **A CSPRNG.** This is mandatory and is the security of the whole
+   session. On a machine without OS entropy, seed a CSPRNG from real
+   entropy; never use `rand()`.
+2. **TLS to the ingress**, or a platform WebSocket. The core contains
+   no TLS, because doing TLS well is a large job and the right choice
+   differs per platform. Options:
+   - mbedTLS (the POSIX backend), BearSSL or wolfSSL on small systems;
+   - the OS's own TLS stack;
+   - a TLS-terminating proxy on the local network.
+
+   The ingress requires TLS 1.2 or later with modern ciphers. Old
+   platforms usually need one of the libraries above, because their
+   native TLS is too old.
+3. A millisecond clock (optional, but needed for timeouts and the
+   heartbeat). Wrap-around at 2^32 is handled.
+
+### Portability notes and tradeoffs
+
+- **No 64-bit integer type.** Wire-level 64-bit values (protobuf
+  varints, Noise nonces, chunk ids) are a two-word `{lo, hi}` struct,
+  and all 32-bit arithmetic is masked. `long long` and `<stdint.h>` are
+  not used. The code assumes `unsigned long` is at least 32 bits (as C89
+  guarantees), `CHAR_BIT == 8`, and that `size_t` is at least 32 bits.
+  The 16-bit `size_t` case is untested: messages can be up to 64 KiB,
+  so 16-bit DOS-class targets would need far-pointer buffers.
+- **AES** uses a byte S-box. This is fast and simple, but it is *not*
+  hardened against cache-timing side channels. That is acceptable for a
+  single-user client talking over a network; it would not be for a
+  shared host running untrusted code. GHASH and X25519 are constant
+  time.
+- **Performance.** The X25519 implementation uses portable radix-2^8
+  arithmetic, which is slow but needs no wide multiplies. It runs once
+  per connection (four scalar multiplications), which is fine even on
+  old CPUs.
+- **Strings** are plain UTF-8 `char*`. JSON escaping and unescaping
+  handle `\u` surrogate pairs. The library never needs locale or ctype
+  functions.
+- The POSIX backend is C99 because the mbedTLS 4 headers use `inline`.
+  It is a reference, not part of the core.
+
+## Credentials and trust model
+
+- The library never persists credentials. It asks your callback for
+  them on every connect. The CLI reads them from environment variables.
+- **Getting a gateway token is out of scope.** The web client calls
+  `POST /api/hatch/token` with a web session cookie. The native app goes
+  Meta login → `proton/login` → `hatch-api.meta.ai/hatch/fetch_leased_vm`.
+  Implementing either flow means handling Meta account credentials and
+  2FA; see RECON §7.
+- **Transport trust:** TLS authenticates the ingress (Meta).
+- **End-to-end trust:** Noise authenticates the *channel*, but the VM's
+  static key is not pinned by anything this library knows. For standard
+  VMs the reference web client also accepts whatever key the VM presents
+  (the attestation is informational there). So by default, trust in a
+  standard VM rests on TLS to the ingress plus the bearer token. If you
+  have a verifier, install an `attest` callback: it receives the
+  attestation, the server static key, the handshake hash and the client
+  nonce.
+- **Confidential VMs** require both the `attest` callback and an
+  `rv_key` callback; without them the connection is refused with
+  `MUSE_EUNSUPPORTED`. This prevents leaking proofs derived from the RV
+  key to an unverified peer. Only the *provisioned* state is
+  implemented: it sends a client proof that is checked against a
+  constant-time-verified vm_proof. The unprovisioned state, which sends
+  the raw RV key, is refused, because the library cannot verify chip
+  attestation.
+
+## Tests
+
+- `test_crypto`, `test_noise`, `test_proto`: SHA-256, HMAC, HKDF,
+  AES-GCM, X25519 and the Noise XX handshake against vectors generated
+  with Node's crypto module (`tests/gen_noise_vectors.mjs`); protobuf
+  encodings against `protoc --encode` using the app's descriptor set.
+- `test_json`, `test_ws`: the JSON reader; WebSocket framing and the
+  upgrade check (including the RFC 6455 sample key and masking vectors).
+- `test_client`: the full stack against `tests/mock_gw.c`, an
+  in-process gateway with a Noise responder. Covered:
+  - HTTP upgrade, fragmented and interleaved WS frames, 7-byte reads;
+  - CVM proofs, request headers, envelopes, resets;
+  - 200 KB bodies split into chunks;
+  - NDJSON split mid-line, lane filtering, cursors;
+  - heartbeat and heartbeat timeout, request timeout, tampered
+    ciphertext, server close, reconnect.
+
+## License / provenance
+
+This is an independent clean-room client written from observing the
+app's behaviour and its shipped web bundle. No code from the app is
+included.

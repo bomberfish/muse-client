@@ -552,15 +552,17 @@ long muse_chat_history(muse_client *c, unsigned limit, unsigned long before_seq,
     mu_buf_init(&p, &c->alloc);
     mu_buf_puts(&p, "/chat/history?limit=");
     mu_buf_put_ulong(&p, limit ? limit : 40);
+    mu_buf_puts(&p, "&transcript_mode=messages");
     if (before_seq) {
         mu_buf_puts(&p, "&before_seq=");
         mu_buf_put_ulong(&p, before_seq);
     }
-    mu_buf_puts(&p, "&transcript_mode=messages");
     if (session_id) {
         mu_buf_puts(&p, "&session_id=");
         mu_buf_put_urlenc(&p, session_id);
     }
+    /* the reference transport always caps history responses at 4 MiB */
+    mu_buf_puts(&p, "&max_bytes=4194304");
     mu_buf_putc(&p, 0);
     if (p.err) {
         mu_buf_free(&p);
