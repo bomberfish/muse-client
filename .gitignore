@@ -10,3 +10,5 @@ examples/cli/muse-cli
 *.token
 captures/
 *.dSYM/
+tests/test_ws
+tests/test_client
