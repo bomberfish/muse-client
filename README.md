@@ -13,13 +13,18 @@ engineered from the macOS app (see [docs/RECON.md](docs/RECON.md)).
 - **Optional POSIX backend** (`backends/posix`): TCP plus mbedTLS 4.x
   for TLS, `/dev/urandom` and `CLOCK_MONOTONIC`. It is kept separate
   from the core and is C99.
-- **CLI example** (`examples/cli/muse-cli`): send a message and stream
-  the reply, listen to the chat, or dump history.
+- **Native login** (`include/muse/muse_auth.h`): Meta's email/phone
+  one-time-code login, 2FA (SMS/TOTP/recovery codes), account selection,
+  token refresh and VM lookup, with a built-in HTTP/1.1 client. Tokens
+  are handed to you; the library never stores them. See
+  [docs/AUTH.md](docs/AUTH.md).
+- **CLI example** (`examples/cli/muse-cli`): log in, send a message and
+  stream the reply, listen to the chat, or dump history.
 
-Status: chat works end to end against an in-process mock gateway
-(`make check`). TLS and the WebSocket upgrade to the real gateway have
-been exercised; a live chat test needs real VM credentials. Voice is
-milestone 3.
+Status: chat and login work end to end against mock servers
+(`make check`, `tests/cli/mock_auth.py`). TLS and the WebSocket upgrade
+to the real gateway have been exercised; the live login and chat test is
+pending. Voice is milestone 3.
 
 ## Build
 
@@ -40,31 +45,43 @@ Tested configurations, all with `-Wall -Wextra -Werror`:
 | Apple clang (arm64) | `-std=c89 -pedantic -O2` | clean, all tests pass |
 | GCC 16 (arm64) | `-std=c89 -pedantic -O2` | clean, all tests pass |
 | clang + ASan/UBSan | `-std=c89 -O1 -fsanitize=address,undefined` | no findings |
-| macOS `leaks` | test_client | 0 leaks |
+| macOS `leaks` | test_client, test_auth | 0 leaks |
 
 ## Using the CLI
 
 ```sh
-export MUSE_VM_ID=...            # your VM id
-export MUSE_GATEWAY_TOKEN=...    # VM gateway token (short-lived)
-export MUSE_NOTARY_TOKEN=...     # optional
+./examples/cli/muse-cli login            # prompts for email/phone and the code
+./examples/cli/muse-cli vms              # list the account's VMs
 ./examples/cli/muse-cli send "hello"     # streams the reply to stdout
 ./examples/cli/muse-cli listen           # follow the chat
 ./examples/cli/muse-cli history 5        # raw JSON events
+./examples/cli/muse-cli logout           # end the session, delete the file
 ```
+
+`login` asks for your email or phone number and the code Meta sends
+you; codes are not echoed. The session (refresh token, access token and
+a random device id) is saved in a mode-0600 file. The path is `-t FILE`,
+else `$MUSE_TOKEN_FILE`, else `~/.config/muse-cli/session`. Chat commands
+use the account's default VM and refresh the access token once if it has
+expired.
+
+Without a session, the chat commands take gateway credentials from
+`MUSE_VM_ID`, `MUSE_GATEWAY_TOKEN` and optionally `MUSE_NOTARY_TOKEN`.
 
 `-v` prints connection progress to stderr; `-v -v` also prints event
 names. The CLI never prints credentials. Ctrl-C during a reply sends
 `chat.cancel`.
 
-Other environment variables: `MUSE_GATEWAY_URL` (default
-`wss://hatch.metaaivm.com/v1/noise`), `MUSE_CA_FILE` (a PEM bundle;
-by default common system locations are tried) and `MUSE_TIMEZONE`
-(an IANA name sent with messages).
+Other environment variables:
+- `MUSE_GATEWAY_URL` (default `wss://hatch.metaaivm.com/v1/noise`, or
+  derived from the VM);
+- `MUSE_CA_FILE` (a PEM bundle; by default common system locations are
+  tried);
+- `MUSE_TIMEZONE` (an IANA name sent with messages);
+- `MUSE_USER_AGENT` (for the login API).
 
-The library does **not** log in to Meta and does not read the macOS
-Keychain. Obtaining a VM gateway token is the embedder's job (see
-"Credentials" below).
+Neither the library nor the CLI reads the macOS Keychain or the app's
+stored tokens.
 
 ## Protocol summary
 
@@ -118,6 +135,7 @@ src/core/                  the library (C89, no I/O)
   mu_ws                    URL parsing, HTTP upgrade, RFC 6455 framing
   mu_client                connection state machine, streams, timers
   mu_chat                  JSON calls, chat helpers
+  mu_auth mu_http          native login, refresh, VM lookup; HTTP/1.1
   mu_json mu_util          JSON, buffers, encoders
 backends/posix/            optional: sockets + mbedTLS, urandom, clock
 examples/cli/              muse-cli
@@ -238,13 +256,12 @@ What you need to provide on a new platform:
 
 ## Credentials and trust model
 
-- The library never persists credentials. It asks your callback for
-  them on every connect. The CLI reads them from environment variables.
-- **Getting a gateway token is out of scope.** The web client calls
-  `POST /api/hatch/token` with a web session cookie. The native app goes
-  Meta login → `proton/login` → `hatch-api.meta.ai/hatch/fetch_leased_vm`.
-  Implementing either flow means handling Meta account credentials and
-  2FA; see RECON §7.
+- The library never persists credentials. `muse_auth` returns tokens to
+  you, and the client asks your callback for gateway credentials on
+  every connect. The CLI keeps its session in a 0600 file it chooses.
+- **Login** follows the app's native one-time-code flow. Passkeys,
+  security keys, password login and browser checkpoints are not
+  portable; [docs/AUTH.md](docs/AUTH.md) lists the fallback for each.
 - **Transport trust:** TLS authenticates the ingress (Meta).
 - **End-to-end trust:** Noise authenticates the *channel*, but the VM's
   static key is not pinned by anything this library knows. For standard
@@ -279,6 +296,11 @@ What you need to provide on a new platform:
   - NDJSON split mid-line, lane filtering, cursors;
   - heartbeat and heartbeat timeout, request timeout, tampered
     ciphertext, server close, reconnect.
+- `test_auth`: every login branch against a scripted server (2FA,
+  account selection, checkpoint, retries, FRL exchange, errors), refresh,
+  logout, VM parsing and gateway derivation. It also covers the HTTP/1.1
+  client (chunked, Content-Length, close-delimited and malformed
+  responses) and checks that no secret reaches the log.
 
 ## License / provenance
 
