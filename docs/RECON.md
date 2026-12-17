@@ -10,6 +10,8 @@ Muse.app itself was not modified. No credentials appear in this document.
 
 §10 cross-checks this report against two later sources, both read statically: the Android APK and the public muse.ai web bundle (December 2026).
 
+§11 diffs Muse.app 17.2 against the 15.1 baseline. **Verdict: no interop break.** Classic XX is unchanged and is still the default. The new post-quantum profile is opt-in.
+
 Tags:
 - **[K]** known: read directly from code.
 - **[V]** verified: implemented here and cross-checked.
@@ -273,7 +275,7 @@ Nothing in either source contradicts the wire format this library implements. Tw
 - **C, shared.** Android uses `Noise_XX_25519_AESGCM_SHA256` and the labels `hatch.noise-auth.{key,client-proof,vm-proof}` (§3), and its framer error names match the chunk rules in §4:
   - `oversize_reassembly`, `duplicate_chunk`, `total_chunks_mismatch`;
   - `chunk_index_out_of_range`, `max_pending_assemblies`.
-- **E, shared.** Android also has a post-quantum hybrid profile, `Noise_NXhfs+skem1_448+MLKEM768_AESGCM_SHA512`. It is absent from the Mac strings and the web bundle.
+- **E, shared.** Android also has a post-quantum hybrid profile, `Noise_NXhfs+skem1_448+MLKEM768_AESGCM_SHA512`. It is absent from the Mac 15.1 strings and the web bundle. Mac 17.2 ships a different hybrid profile (§11).
   - It is negotiated with the `X-Hatch-Noise-Profile` and `X-Hatch-Noise-Profile-Refusal` headers.
   - New labels: `hatch.noise-auth.hybrid.{key,attestation,proof}.v1`.
   - Rule strings: "device credentials need the pq1 profile" and "pq1 takes private auth or device credentials, not both".
@@ -358,3 +360,103 @@ No values were extracted, copied or used.
 - The legal pages `/privacy` and `/terms` carry per-response anti-CSRF tokens (`LSD`, `ajaxpipe_token`, `DTSGInitialData`). These are ephemeral session values, not client secrets.
 
 **Use in this library:** none. The library uses none of these, just as it does not use the Mac Info.plist client tokens.
+
+## 11. Muse.app 17.2 diff (Dec 2026)
+
+Target: Muse.app 17.2 (build 1140777282), thin arm64 copy SHA-256 `96d0237c…e8a6`, read in IDA next to the 15.1 IDB (build 1131854369). The bundled web client `Contents/Resources/hatch/index.html` was diffed as well. Static analysis only; Muse.app was not modified.
+
+### 11.1 Verdict
+
+**No interop break. The client needs no change.**
+- Classic `Noise_XX_25519_AESGCM_SHA256` is unchanged and is still what a connection uses unless a caller opts in to the new profile.
+- The new post-quantum profile is opt-in. It is requested only with a `noise_profile` query parameter, which this library does not send.
+- Everything else this library relies on is unchanged: the gateway URL, framing, auth endpoints, chat and voice paths, and the capabilities list.
+
+### 11.2 Unchanged [K]
+
+- **Noise core.** All 49 `facebook::tigon::noise::core::` functions present in both builds are byte-for-byte the same size, among them:
+  - every `InitiatorHandshake::*` (InitializeSymmetric, WriteMessage1, ReadMessage2, WriteMessage3, MixKey, Split, Finalize);
+  - every `Transport::*`;
+  - `Encode/DecodeTransportFrame`, `EncodeServiceFrame`, `EncodeServiceRequestEnvelope`;
+  - `Encode/DecodePrivateAuthMessage{1,2,3}`, `ComputePrivateAuthClientProof`, `VerifyPrivateAuthVmProof`;
+  - `Aes256GcmSeal/Open`, `HkdfSha256`, `Sha256Concat`.
+- **Crypto helpers.** `X25519Dh` and `HmacSha256` changed size, but only because they were refactored onto a shared mbedTLS helper. They keep the same length checks and the same all-zero DH rejection.
+- **Handshake wrapper.** `NoiseHandshake::writeMessage1`, `readMessage2Detailed`, `writeMessage3` and `finalize` each gained one hybrid dispatch at the top (`if (hybrid) return NoiseHybridHandshake::…`). Below that, the classic body is identical to 15.1.
+  - One new guard: "writeMessage1: device credentials need the pq1 profile". It only fires when device credentials are configured, which this library never does.
+- **Framer and URL.** `NoiseFramer::decode` and `serializeFrame` are the same size. So is `noiseIngressURL` (1060 bytes, which builds `/v1/noise?…auth_token=…&notary_token=…`).
+- **`app_id=endo-macos`** is unchanged. In 15.1 it was a C string in the Swift gateway-URL builder (the caller of `HCHTigonRoutedNoiseGatewayTransport.gatewayPreconnectHost(for:)`). In 17.2 the same builder makes it from Swift small-string immediates (`app_id=`, then `endo-mac` + `os`), so it no longer shows up in `strings`. Only the encoding changed, not the value.
+- **Strings.** Present in both builds with the same counts:
+  - Noise: the `hatch.noise-auth.{key,vm-proof,client-proof}.v1` labels, `hatch:cvm-host-data:v1` and `/v1/noise`;
+  - auth: every `/hatch/auth/*`, `/hatch/fetch_vms`, `/hatch/consent*` and `/hatch/refresh_access_token`;
+  - chat: `/chat/{stream,subscribe,cancel,history}`, `delta.*`, `chat_cancel` and `delta_stream`;
+  - voice: `/api/voice/dictation`;
+  - headers: `vm_notary_tokens` and all the `X-Hatch-*` headers.
+- **Web client.** The protocol snippets are identical after normalising identifiers:
+  - the XX pattern, labels, `vm-proof-key`/`client-proof-key` and `hatch:cvm-host-data:v1`;
+  - the `vm_id` URL handling, `app_id`/`app_version`, `chat_cancel`/`delta_stream` and `binaryType = arraybuffer`;
+  - the `delegation.` notary endorse step.
+  - The web client has no `noise_profile`, no `X-Hatch-Noise-Profile` and no ML-KEM, so it still speaks classic XX only.
+- **Attestation.** The `SevVerifier::verify`, `verify_with_chip_policy` and `verify_without_nonce` paths are unchanged. This check is client-side only, as in §3.
+
+### 11.3 New: hybrid post-quantum Noise [K unless tagged]
+
+- **Profiles.**
+  - `Noise_NX1mlkem_MLKEM768+P521_AESGCM_SHA512` (`pq1`);
+  - `Noise_NX1mlkem_MLKEM1024+P521_AESGCM_SHA512` (`pq1-1024`).
+  - These are not the Android profile from §10.1.
+  - ML-KEM is PQCP mlkem-native (`tigon_mlkem768/1024_*`). P-521, SHA-512 and HMAC-SHA512 come from mbedTLS.
+- **Selection.**
+  - The outer profile enum is: 0 = classic XX with no query parameter, 1 = `noise_profile=pq1`, 2 = `noise_profile=pq1-1024`. Any other value throws "unknown Noise handshake profile".
+  - The parameter is added in `NoiseGatewayCarrier::upgradeUrl` (`kHybridProfileQueryParam`).
+  - `NoiseGatewayCarrier::upgradeHeaders` removes any caller-supplied `X-Hatch-Noise-Profile` header (case-insensitive compare) along with `Authorization`, so the query parameter is the only way to signal the profile.
+- **Who can use it.**
+  - "pq1 takes private auth or device credentials, not both".
+  - "pq1 cannot be combined with legacy initiator extra data". The shared-agent `{2: 1}` msg1 payload is that kind of legacy extra data.
+  - With a hybrid profile, `NoiseGatewayCarrier::start` requires a config whose mode field is 2. In `writeMessage1`, mode 2 selects the private-auth (CVM) branch, so this is very likely the same `NoisePrivateAuthConfig` mode **[G]**.
+  - In short, pq1 is a CVM / device-credential feature. A standard-VM token connection like this library's cannot use it.
+- **Refusal.**
+  - The server can answer the upgrade with `X-Hatch-Noise-Profile-Refusal` (`makeNoiseUpgradeResponse`). This surfaces as `noise.profile_refused` (`kNoiseDetailProfileRefused`).
+  - `NoiseChannelManager::{failConnectionAcquisition, onCarrierFailureForGeneration, processHandshakeFailed}` treat that error as its own class, keyed on whether the profile was hybrid.
+  - Whether the app then retries with classic XX was not fully traced **[B]**. It does not matter here, because this library never requests pq1.
+- **Auth labels.** `hatch.noise-auth.hybrid.{key,attestation,proof}.v2`, plus `ComputeHybridAttestationCommitment`.
+  - The new initiators are `Hybrid{Owner,PrivateAuth,DeviceAuth}Initiator`, `EncodeDeviceAuthMessage1` and `SessionChannel`.
+  - The Rust verifier gained `verify_transcript_commitment[_with_chip_policy]`.
+- **Message layout (partial).**
+  - msg1: MixHash, then a 64-byte RNG seed, then `MlKem{768,1024}KeypairFromSeed`, then a 66-byte value that is written and MixHash'd (P-521, likely compressed **[G]**).
+  - msg2: at most 65535 bytes, read with `ReadMessage2Tokens` + `DecryptAndHash`.
+  - The rest of msg2/msg3 and the split were not recovered **[B]**.
+
+### 11.4 Is classic XX still the default? Evidence
+
+For (strong, static):
+- **No profile setter.** None of the 14 `-[HCHNoiseGatewayCarrierBridge startWithURL:…]` selectors takes a profile. The one that reaches the controller's `start` `bzero`s the 0xA8-byte config and never writes the profile byte (`+0xA2`).
+- **No other writer.**
+  - A `STRB #0xA2` scan over the hatch, tigon and bridge code finds only the struct-copy helper.
+  - A wider scan for STR/STP stores that reach `+0xA2` finds only unrelated stack stores.
+  - `HCHGatewayDialConfig` (NSUserDefaults `hatch_gateway_dial_config`) has no profile field.
+- **No API or flag.** There is no ObjC selector, Swift symbol or feature-flag string for a Noise profile (`noiseProfile`, `hybridProfile`, `pq1`, `postQuantum`).
+- **No web support.** The bundled web client, which runs the main chat UI, has no hybrid code.
+
+Against (not ruled out):
+- **Indirect write.** The profile byte could be set through a whole-struct copy from a source not traced here. The `HCHNoiseGatewayDuplexStream …explicitPrivateAuth…` init paths, which are CVM only, were not decompiled.
+- **Server policy.** Even if the app opts in for CVMs, nothing here shows the server *requiring* pq1. Only a live test can show the server's current policy.
+
+### 11.5 Other 17.2 deltas (not used by this library)
+
+- **HTTP zstd toggles removed.** `NoiseChannelManager::setHttpZstd{Enabled,Paths,UploadsEnabled}` and `isHttpZstdPath` are gone. The `noise.zstd_*` error strings remain. This library never offered zstd, so nothing changes for it.
+- **New HTTP APIs:** `/api/wallet/*` (credential vault), `/api/migration/{export,import}` and `/api/recovery/storage`.
+- **New flags:** `hatch_credential_vault:*`, `endo_auth_rollout_device:*`, `hatch_desktop:*`, `hatch_reset_replace_key` and `hatch_web:hatch_eu_pjs`. There is also a `sanctions_attestation` JSON field.
+- **New CVM error codes in the web client:** `cvm_enrollment_required`, `cvm_key_required`, `cvm_key_rejected`, `cvm_key_storage_unavailable`, `cvm_chip_pin_unavailable`, `cvm_chip_verification_failed` and `cvm_fresh_key_unpinned`. They map to enrol or unlock UI. They would only matter if CVM support is added later.
+
+### 11.6 What would need to change, and when
+
+- **Now:** nothing.
+- **If the server ever requires pq1** for a connection type this library uses, the symptom would be:
+  - a refused upgrade carrying `X-Hatch-Noise-Profile-Refusal`, or a `noise.profile_refused` error;
+  - or a failed XX handshake against a VM that used to work.
+- **The fix in that case is large:**
+  - C89 ML-KEM-768 (FIPS 203), P-521 ECDH, SHA-512, HMAC-SHA512 and HKDF-SHA512;
+  - the `NX1mlkem` hybrid pattern;
+  - the v2 auth labels;
+  - recovering the msg2/msg3 layout that §11.3 leaves open.
+  - Portability tradeoff: mlkem-native is portable C, but it is C99 and outside the vendoring allowance, so it would need either a C89 port or the user's approval.
