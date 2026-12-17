@@ -97,8 +97,30 @@ $(MOCK_GW_SERVER): tests/cli/mock_gw_server.c tests/mock_gw.c tests/mock_gw.h $(
 
 mock-gw: $(MOCK_GW_SERVER)
 
+# ---- optional Win32 backend (Winsock2 + Schannel), C89 --------------------
+# Build with a Windows compiler, e.g. from macOS/Linux:
+#   make win32 CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar \
+#        RANLIB=x86_64-w64-mingw32-ranlib
+# win32-check cross-builds x86_64 and i686 into a temp dir and runs the
+# tests under Wine (throwaway prefix; TLS against local openssl/socat).
+WIN32_LIBS = -lws2_32 -lsecur32 -lcrypt32 -ladvapi32
+WIN32_TEST = tests/win32/test_win32.exe
+
+backends/win32/muse_win32.o: backends/win32/muse_win32.c backends/win32/muse_win32.h
+	$(CC) $(ALLCFLAGS) -Ibackends/win32 -c backends/win32/muse_win32.c -o $@
+
+$(WIN32_TEST): tests/win32/test_win32.c backends/win32/muse_win32.o $(LIB)
+	$(CC) $(ALLCFLAGS) -Ibackends/win32 -o $@ tests/win32/test_win32.c \
+	    backends/win32/muse_win32.o $(LIB) $(WIN32_LIBS)
+
+win32: $(WIN32_TEST)
+
+win32-check: $(MOCK_GW_SERVER)
+	sh tests/win32/run.sh x86_64
+	sh tests/win32/run.sh i686
+
 clean:
 	rm -f $(CORE_OBJS) $(LIB) $(TESTS) backends/posix/muse_posix.o $(CLI) \
-	    $(MOCK_GW_SERVER)
+	    $(MOCK_GW_SERVER) backends/win32/muse_win32.o $(WIN32_TEST)
 
-.PHONY: all check clean cli mock-gw
+.PHONY: all check clean cli mock-gw win32 win32-check
