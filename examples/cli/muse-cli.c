@@ -8,6 +8,24 @@
  *   muse-cli [-v] [-t FILE] listen           print assistant messages
  *   muse-cli [-v] [-t FILE] history [N]      print the last N chat events
  *
+ * Voice (file based; the library does no audio I/O):
+ *   muse-cli [-f] dictate IN       speech to text: print the transcript
+ *   muse-cli [-o OUT] speak "text" text to speech: write MP3 to OUT
+ *   muse-cli [-f] [-o OUT] voice IN
+ *                                  one voice turn: dictate IN, send the
+ *                                  transcript, print the reply and write
+ *                                  it as MP3 to OUT
+ * IN is a WAV file (PCM 8/16/24/32-bit or float, any rate and channel
+ * count) or "-" for stdin: WAV, or raw signed 16-bit little-endian mono
+ * at 24 kHz (e.g. from "rec -q -t raw -r 24000 -e signed -b 16 -c 1 -";
+ * Ctrl-C ends the recording). Audio is sent at real-time pace unless -f
+ * is given. OUT defaults to reply.mp3; "-" writes the MP3 to stdout (the
+ * reply text then goes to stderr).
+ * Voice environment: MUSE_TTS = auto (default: the VM, then HTTPS with the
+ * session's access token), vm or https (speak then needs no VM);
+ * MUSE_VOICE_ID (default: the VM's active voice); MUSE_OUTPUT_MODALITY
+ * (default "voice"; empty to omit it from the voice turn's message).
+ *
  * Session file (FILE): -t, else $MUSE_TOKEN_FILE, else
  * $HOME/.config/muse-cli/session. It holds the refresh and access tokens
  * and a random device id, mode 0600. Nothing else is written anywhere and
@@ -21,6 +39,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,15 +52,37 @@
 #include "muse/muse.h"
 #include "muse/muse_auth.h"
 #include "muse/muse_json.h"
+#include "muse/muse_voice.h"
+#include "muse/muse_audio.h"
 #include "muse_posix.h"
 
 #define REPLY_TIMEOUT_MS 180000L
+#define VOICE_IN_MAX     (256UL * 1024 * 1024) /* WAV file size limit */
+#define REPLY_TEXT_MAX   (64UL * 1024)         /* reply text to speak */
+#define CHUNK_SAMPLES    4096                  /* as the reference */
+
+enum { M_SEND, M_LISTEN, M_HISTORY, M_DICTATE, M_SPEAK, M_VOICE };
 
 typedef struct {
     muse_client *c;
-    int verbose, mode; /* 0 send, 1 listen, 2 history */
+    int verbose, mode; /* M_* */
     const char *text;
     unsigned history_n;
+    FILE *txt;         /* reply text output */
+
+    /* voice */
+    const char *in_path, *out_path;
+    int fast;
+    int vdone, verr, vstatus;
+    char vcode[64], vmsg[256];
+    char *transcript;
+    char *reply;
+    size_t reply_n;
+    unsigned char *mp3;
+    size_t mp3_n, mp3_cap;
+    int mp3_oom;
+    char voice_id[256];
+    int got_voice;
 
     /* progress */
     int got_history, history_err, subscribed, sent, acked, done, fail;
@@ -355,6 +396,7 @@ static muse_auth *auth_open(const muse_platform *pf, muse_posix_tls *tls,
     /* testing against a local mock only */
     ac.api_base = getenv("MUSE_API_BASE");
     ac.proton_url = getenv("MUSE_PROTON_URL");
+    ac.tts_url = getenv("MUSE_TTS_URL");
     ac.device_id = s->device_id[0] ? s->device_id : NULL;
     ac.unix_time = unix_now;
     if (muse_auth_new(&ac, &au) != MUSE_OK)
@@ -543,7 +585,7 @@ static void on_history(void *user, int err, int status, const char *body,
         if (muse_json_get_in(&ev, "seq", &seq) == 0 &&
             muse_json_ulong(&seq, &s) == 0 && s > a->newest_seq)
             a->newest_seq = s;
-        if (a->mode == 2) {
+        if (a->mode == M_HISTORY) {
             fwrite(ev.p, 1, ev.n, stdout);
             fputc('\n', stdout);
         }
@@ -573,7 +615,7 @@ static void on_ack(void *user, int err, const char *mid, const char *sid,
 
 static int is_reply(const app *a, const char *reply_to)
 {
-    if (a->mode == 1)
+    if (a->mode == M_LISTEN)
         return 1;
     if (!a->sent)
         return 0;
@@ -587,8 +629,8 @@ static void on_start(void *user, const char *mid, const char *reply_to)
     if (!is_reply(a, reply_to))
         return;
     snprintf(a->cur_msg, sizeof a->cur_msg, "%s", mid);
-    if (a->mode == 1)
-        fputs("assistant: ", stdout);
+    if (a->mode == M_LISTEN)
+        fputs("assistant: ", a->txt);
 }
 
 static void on_text(void *user, const char *mid, const char *text, size_t n)
@@ -596,9 +638,17 @@ static void on_text(void *user, const char *mid, const char *text, size_t n)
     app *a = (app *)user;
     if (!a->cur_msg[0] || strcmp(mid, a->cur_msg) != 0)
         return;
-    fwrite(text, 1, n, stdout);
-    fflush(stdout);
+    fwrite(text, 1, n, a->txt);
+    fflush(a->txt);
     a->printed = 1;
+    if (a->mode == M_VOICE) {
+        if (!a->reply)
+            a->reply = (char *)calloc(1, REPLY_TEXT_MAX + 1);
+        if (a->reply && n <= REPLY_TEXT_MAX - a->reply_n) {
+            memcpy(a->reply + a->reply_n, text, n);
+            a->reply_n += n;
+        }
+    }
 }
 
 static void on_mdone(void *user, const char *mid, const char *reply_to,
@@ -609,12 +659,14 @@ static void on_mdone(void *user, const char *mid, const char *reply_to,
     if (!a->cur_msg[0] || strcmp(mid, a->cur_msg) != 0)
         return;
     a->cur_msg[0] = '\0';
-    if (a->printed)
-        fputc('\n', stdout);
+    if (a->printed) {
+        fputc('\n', a->txt);
+        fflush(a->txt);
+    }
     a->printed = 0;
     if (strcmp(status, "completed") != 0)
         fprintf(stderr, "(reply %s)\n", status);
-    if (a->mode == 0)
+    if (a->mode == M_SEND || a->mode == M_VOICE)
         a->done = 1;
 }
 
@@ -675,6 +727,552 @@ static int wait_for(app *a, const int *flag, long ms)
     return *flag ? MUSE_OK : interrupted ? MUSE_ECANCELLED : MUSE_EREMOTE;
 }
 
+/* ---- voice ---- */
+
+static double mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void vreset(app *a)
+{
+    a->vdone = 0;
+    a->verr = MUSE_OK;
+    a->vstatus = 0;
+    a->vcode[0] = a->vmsg[0] = '\0';
+}
+
+static void vstore(app *a, int err, int status, const char *code,
+                   const char *msg)
+{
+    a->vdone = 1;
+    a->verr = err;
+    a->vstatus = status;
+    snprintf(a->vcode, sizeof a->vcode, "%s", code ? code : "");
+    snprintf(a->vmsg, sizeof a->vmsg, "%s", msg ? msg : "");
+}
+
+/* "dictation failed: not supported (HTTP 404) [not_found]: no route" */
+static void vreport(const app *a, const char *what)
+{
+    fprintf(stderr, "%s failed: %s", what, muse_strerror(a->verr));
+    if (a->vstatus)
+        fprintf(stderr, " (HTTP %d)", a->vstatus);
+    if (a->vcode[0])
+        fprintf(stderr, " [%s]", a->vcode);
+    if (a->vmsg[0])
+        fprintf(stderr, ": %s", a->vmsg);
+    fputc('\n', stderr);
+}
+
+/* Audio input: a converted WAV in memory, or raw s16le on stdin. */
+typedef struct {
+    short *pcm;        /* WAV: mono 24 kHz samples */
+    size_t n, pos;
+    int raw;           /* streaming raw stdin */
+    unsigned char carry[2];
+    size_t carry_n;
+    int eof;
+} audio_src;
+
+static int read_all(FILE *f, unsigned char **out, size_t *n,
+                    const unsigned char *head, size_t head_n)
+{
+    size_t cap = 1 << 16, len = head_n;
+    unsigned char *b = (unsigned char *)malloc(cap);
+    if (!b)
+        return -1;
+    memcpy(b, head, head_n);
+    for (;;) {
+        size_t k;
+        if (len == cap) {
+            unsigned char *nb;
+            if (cap >= VOICE_IN_MAX) {
+                free(b);
+                fprintf(stderr, "audio input too large\n");
+                return -1;
+            }
+            nb = (unsigned char *)realloc(b, cap * 2);
+            if (!nb) {
+                free(b);
+                return -1;
+            }
+            b = nb;
+            cap *= 2;
+        }
+        k = fread(b + len, 1, cap - len, f);
+        len += k;
+        if (k == 0) {
+            if (ferror(f)) {
+                free(b);
+                return -1;
+            }
+            break;
+        }
+    }
+    *out = b;
+    *n = len;
+    return 0;
+}
+
+/* WAV bytes -> mono 16-bit at MUSE_DICTATION_RATE. */
+static int wav_to_src(const unsigned char *buf, size_t n, audio_src *src,
+                      int verbose)
+{
+    muse_wav_info w;
+    muse_resampler r;
+    short *mono, *out;
+    size_t got;
+    int rc = muse_wav_parse(buf, n, &w);
+    if (rc != 0) {
+        fprintf(stderr, "%s\n", rc == -2 ? "unsupported WAV encoding (use"
+                " PCM or float)" : "not a valid WAV file");
+        return -1;
+    }
+    if (verbose)
+        fprintf(stderr, "* WAV: %u ch, %lu Hz, %u-bit %s, %.1f s\n",
+                w.channels, w.rate, w.bits,
+                w.format == MUSE_WAV_FLOAT ? "float" : "PCM",
+                (double)w.frames / (double)w.rate);
+    if (w.frames == 0) {
+        fprintf(stderr, "WAV file has no samples\n");
+        return -1;
+    }
+    mono = (short *)malloc(w.frames * sizeof *mono);
+    if (!mono)
+        return -1;
+    muse_pcm_to_mono16(buf + w.data_off, w.frames, &w, mono);
+    if (w.rate == MUSE_DICTATION_RATE) {
+        src->pcm = mono;
+        src->n = w.frames;
+        return 0;
+    }
+    if (muse_resampler_init(&r, w.rate, MUSE_DICTATION_RATE) != 0) {
+        free(mono);
+        return -1;
+    }
+    out = (short *)malloc(muse_resampler_max_out(&r, w.frames) * sizeof *out);
+    if (!out) {
+        free(mono);
+        return -1;
+    }
+    got = muse_resampler_run(&r, mono, w.frames, out);
+    free(mono);
+    src->pcm = out;
+    src->n = got;
+    return 0;
+}
+
+static int src_open(const char *path, audio_src *src, int verbose)
+{
+    unsigned char *buf, head[4];
+    size_t n, k = 0;
+    int rc;
+    memset(src, 0, sizeof *src);
+    if (strcmp(path, "-") == 0) {
+        while (k < 4) {
+            ssize_t r = read(0, head + k, 4 - k);
+            if (r <= 0)
+                break;
+            k += (size_t)r;
+        }
+        if (k == 4 && memcmp(head, "RIFF", 4) == 0) {
+            if (read_all(stdin, &buf, &n, head, 4) != 0)
+                return -1;
+        } else {
+            /* raw s16le: keep what was read */
+            src->raw = 1;
+            src->pcm = (short *)malloc(2 * sizeof *src->pcm);
+            if (!src->pcm)
+                return -1;
+            src->n = k / 2;
+            if (k >= 2)
+                src->pcm[0] = (short)(head[0] | (head[1] << 8));
+            if (k >= 4)
+                src->pcm[1] = (short)(head[2] | (head[3] << 8));
+            if (k & 1) {
+                src->carry[0] = head[k - 1];
+                src->carry_n = 1;
+            }
+            src->eof = k < 4;
+            if (verbose)
+                fprintf(stderr, "* raw s16le 24 kHz mono on stdin\n");
+            return 0;
+        }
+    } else {
+        FILE *f = fopen(path, "rb");
+        if (!f) {
+            fprintf(stderr, "cannot open %s: %s\n", path, strerror(errno));
+            return -1;
+        }
+        rc = read_all(f, &buf, &n, head, 0);
+        fclose(f);
+        if (rc != 0)
+            return -1;
+    }
+    rc = wav_to_src(buf, n, src, verbose);
+    free(buf);
+    return rc;
+}
+
+/* Up to max samples; 0 at the end, -1 on a read error, -2 when the
+ * connection failed. Raw stdin is read as it
+ * arrives, while c keeps being polled (heartbeats, server records). */
+static long src_read(audio_src *src, muse_client *c, short *out, size_t max)
+{
+    unsigned char b[2 * CHUNK_SAMPLES];
+    size_t k = 0, i;
+    if (src->pos < src->n) {
+        k = src->n - src->pos < max ? src->n - src->pos : max;
+        memcpy(out, src->pcm + src->pos, k * sizeof *out);
+        src->pos += k;
+        return (long)k;
+    }
+    if (!src->raw || src->eof)
+        return 0;
+    if (max > CHUNK_SAMPLES)
+        max = CHUNK_SAMPLES;
+    memcpy(b, src->carry, src->carry_n);
+    k = src->carry_n;
+    /* fill the chunk at the producer's pace (e.g. rec) */
+    while (k < 2 * max && !interrupted) {
+        struct pollfd p;
+        ssize_t r;
+        int pr;
+        p.fd = 0;
+        p.events = POLLIN;
+        pr = poll(&p, 1, 50);
+        if (pr < 0 && errno == EINTR)
+            break;
+        if (pr < 0)
+            return -1;
+        if (pr == 0) {
+            if (muse_poll(c, 0) != MUSE_OK)
+                return -2;
+            continue;
+        }
+        r = read(0, b + k, 2 * max - k);
+        if (r < 0 && errno == EINTR)
+            break;
+        if (r < 0)
+            return -1;
+        if (r == 0) {
+            src->eof = 1;
+            break;
+        }
+        k += (size_t)r;
+    }
+    for (i = 0; i + 1 < k; i += 2) {
+        int v = b[i] | (b[i + 1] << 8);
+        out[i / 2] = (short)(v >= 32768 ? v - 65536 : v);
+    }
+    src->carry_n = k & 1;
+    if (src->carry_n)
+        src->carry[0] = b[k - 1];
+    return (long)(k / 2);
+}
+
+static void d_session(void *u, const char *sid, const char *rid)
+{
+    app *a = (app *)u;
+    (void)rid;
+    if (a->verbose)
+        fprintf(stderr, "* dictation session %s\n", sid);
+}
+
+static void d_partial(void *u, const char *t)
+{
+    app *a = (app *)u;
+    if (a->verbose)
+        fprintf(stderr, "* hearing: %s\n", t);
+}
+
+static void d_final(void *u, const char *t)
+{
+    app *a = (app *)u;
+    free(a->transcript);
+    a->transcript = strdup(t);
+}
+
+static void v_done(void *u, int err, int status, const char *code,
+                   const char *msg)
+{
+    vstore((app *)u, err, status, code, msg);
+}
+
+/* Stream the input to /api/voice/dictation; a->transcript on success. */
+static int run_dictation(app *a, audio_src *src)
+{
+    muse_dictation_handlers dh;
+    short buf[CHUNK_SAMPLES];
+    double t0;
+    unsigned long sent = 0;
+    long id, n;
+    int rc;
+
+    memset(&dh, 0, sizeof dh);
+    dh.on_session = d_session;
+    dh.on_partial = d_partial;
+    dh.on_final = d_final;
+    dh.on_done = v_done;
+    vreset(a);
+    id = muse_dictation_start(a->c, 0, &dh, a);
+    if (id < 0) {
+        fprintf(stderr, "dictation failed: %s\n", muse_strerror((int)id));
+        return (int)id;
+    }
+    if (src->raw)
+        fprintf(stderr, "* listening (end the input or press Ctrl-C to"
+                        " finish)\n");
+    t0 = mono_ms();
+    while (!a->vdone) {
+        if (interrupted)
+            break;
+        n = src_read(src, a->c, buf, CHUNK_SAMPLES);
+        if (n == -2) {
+            fprintf(stderr, "connection lost\n");
+            return MUSE_EIO;
+        }
+        if (n < 0) {
+            fprintf(stderr, "reading audio failed: %s\n", strerror(errno));
+            muse_stream_cancel(a->c, id);
+            return MUSE_EIO;
+        }
+        if (n == 0 && interrupted)
+            break;
+        if (n == 0) {
+            if (src->raw && !src->eof)
+                continue; /* poll interrupted without data */
+            break;
+        }
+        /* real-time pace, like a microphone */
+        for (;;) {
+            double due = t0 + (double)(sent + (unsigned long)n) * 1000.0 /
+                              (double)MUSE_DICTATION_RATE;
+            double now = mono_ms();
+            long wait = a->fast || now >= due ? 0 : (long)(due - now) + 1;
+            rc = muse_poll(a->c, wait);
+            if (rc != MUSE_OK) {
+                fprintf(stderr, "connection lost: %s\n", muse_strerror(rc));
+                return rc;
+            }
+            if (!wait || a->vdone)
+                break;
+        }
+        if (a->vdone)
+            break;
+        rc = muse_dictation_write(a->c, id, buf, (size_t)n);
+        if (rc != MUSE_OK && !a->vdone) {
+            fprintf(stderr, "sending audio failed: %s\n", muse_strerror(rc));
+            muse_stream_cancel(a->c, id);
+            return rc;
+        }
+        sent += (unsigned long)n;
+    }
+    if (interrupted) {
+        interrupted = 0; /* Ctrl-C while recording: end of audio */
+        fputs("\n", stderr);
+    }
+    if (a->verbose)
+        fprintf(stderr, "* sent %.1f s of audio\n",
+                (double)sent / (double)MUSE_DICTATION_RATE);
+    if (!a->vdone && (rc = muse_dictation_finish(a->c, id)) != MUSE_OK &&
+        !a->vdone) {
+        fprintf(stderr, "dictation failed: %s\n", muse_strerror(rc));
+        return rc;
+    }
+    rc = wait_for(a, &a->vdone, 30000);
+    if (rc != MUSE_OK) {
+        if (!a->vdone)
+            muse_stream_cancel(a->c, id);
+        return rc;
+    }
+    if (a->verr != MUSE_OK) {
+        vreport(a, "dictation");
+        return a->verr;
+    }
+    if (!a->transcript || !a->transcript[0]) {
+        fprintf(stderr, "dictation: no speech recognised\n");
+        return MUSE_EPROTO;
+    }
+    return MUSE_OK;
+}
+
+static void on_mp3(void *u, const unsigned char *p, size_t n)
+{
+    app *a = (app *)u;
+    if (a->mp3_oom)
+        return;
+    if (n > a->mp3_cap - a->mp3_n) {
+        size_t cap = a->mp3_cap ? a->mp3_cap : 1 << 16;
+        unsigned char *nb;
+        while (cap - a->mp3_n < n)
+            cap *= 2;
+        nb = (unsigned char *)realloc(a->mp3, cap);
+        if (!nb) {
+            a->mp3_oom = 1;
+            return;
+        }
+        a->mp3 = nb;
+        a->mp3_cap = cap;
+    }
+    memcpy(a->mp3 + a->mp3_n, p, n);
+    a->mp3_n += n;
+}
+
+static void on_voice(void *u, int err, const char *v)
+{
+    app *a = (app *)u;
+    snprintf(a->voice_id, sizeof a->voice_id, "%s", v);
+    a->got_voice = 1;
+    if (a->verbose)
+        fprintf(stderr, "* voice %s%s%s\n", v, err ? " (lookup failed: " : "",
+                err ? muse_strerror(err) : "");
+    if (a->verbose && err)
+        fputs(")\n", stderr);
+}
+
+/* HTTPS TTS with the session's access token (refreshed once if needed).
+ * Needs its own TLS connection: the gateway one stays open. */
+static int tts_https(app *a, const muse_platform *pf, session *s,
+                     const char *voice, const char *text)
+{
+    muse_posix_tls *t2;
+    muse_auth *au;
+    muse_tokens t;
+    int rc = MUSE_EAUTH;
+
+    if (!s->access && !s->refresh) {
+        fprintf(stderr, "HTTPS TTS needs a session: run 'muse-cli login'\n");
+        return MUSE_EAUTH;
+    }
+    if (muse_posix_tls_new(NULL, 10000, &t2) != MUSE_OK)
+        return MUSE_EIO;
+    au = auth_open(pf, t2, s);
+    if (!au) {
+        muse_posix_tls_free(t2);
+        return MUSE_ENOMEM;
+    }
+    a->mp3_n = 0;
+    a->mp3_oom = 0;
+    if (s->access)
+        rc = muse_auth_tts(au, s->access, voice, text, on_mp3, a);
+    if (rc == MUSE_EAUTH && s->refresh &&
+        (!s->access || muse_auth_error(au) == MUSE_AUTHERR_REJECTED)) {
+        fprintf(stderr, "* refreshing access token\n");
+        rc = muse_auth_refresh(au, s->refresh, &t);
+        if (rc == MUSE_OK) {
+            adopt_tokens(s, &t);
+            muse_tokens_free(au, &t);
+            if (session_save(s) != 0)
+                fprintf(stderr, "warning: could not update %s\n", s->path);
+            a->mp3_n = 0;
+            rc = muse_auth_tts(au, s->access, voice, text, on_mp3, a);
+        }
+    }
+    if (rc != MUSE_OK) {
+        if (rc == MUSE_EIO && muse_posix_tls_error(t2)[0])
+            fprintf(stderr, "[%s]\n", muse_posix_tls_error(t2));
+        auth_report(au, "HTTPS TTS", rc);
+    } else if (a->mp3_oom) {
+        rc = MUSE_ENOMEM;
+    }
+    muse_auth_free(au);
+    muse_posix_tls_free(t2);
+    return rc;
+}
+
+static int write_mp3(const app *a)
+{
+    const char *path = a->out_path ? a->out_path : "reply.mp3";
+    int to_stdout = strcmp(path, "-") == 0;
+    FILE *f = to_stdout ? stdout : fopen(path, "wb");
+    int ok;
+    if (!f) {
+        fprintf(stderr, "cannot write %s: %s\n", path, strerror(errno));
+        return MUSE_EIO;
+    }
+    ok = fwrite(a->mp3, 1, a->mp3_n, f) == a->mp3_n;
+    ok = (to_stdout ? fflush(f) : fclose(f)) == 0 && ok;
+    if (!ok) {
+        fprintf(stderr, "writing %s failed\n", path);
+        return MUSE_EIO;
+    }
+    if (!to_stdout)
+        fprintf(stderr, "* wrote %lu bytes of MP3 to %s\n",
+                (unsigned long)a->mp3_n, path);
+    return MUSE_OK;
+}
+
+/* Text to MP3: the VM's voice.speak, then (MUSE_TTS=auto) HTTPS TTS. */
+static int run_speak(app *a, const muse_platform *pf, session *s,
+                     const char *text)
+{
+    muse_speak_handlers sh;
+    const char *mode = getenv("MUSE_TTS");
+    const char *voice;
+    int use_vm, use_https, rc = MUSE_EUNSUPPORTED;
+    long id;
+
+    if (!mode || !mode[0])
+        mode = "auto";
+    use_vm = strcmp(mode, "https") != 0;
+    use_https = strcmp(mode, "vm") != 0;
+    if (!use_vm && !use_https)
+        return MUSE_EARG;
+
+    voice = getenv("MUSE_VOICE_ID");
+    if (voice && voice[0]) {
+        snprintf(a->voice_id, sizeof a->voice_id, "%s", voice);
+    } else if (!a->c) {
+        snprintf(a->voice_id, sizeof a->voice_id, "%s", MUSE_VOICE_DEFAULT);
+    } else {
+        a->got_voice = 0;
+        id = muse_voice_active_voice(a->c, on_voice, a);
+        if (id < 0 || wait_for(a, &a->got_voice, 15000) != MUSE_OK) {
+            if (interrupted || a->fail)
+                return MUSE_ECANCELLED;
+            snprintf(a->voice_id, sizeof a->voice_id, "%s",
+                     MUSE_VOICE_DEFAULT);
+        }
+    }
+    voice = a->voice_id;
+
+    if (use_vm && a->c) {
+        memset(&sh, 0, sizeof sh);
+        sh.on_audio = on_mp3;
+        sh.on_done = v_done;
+        vreset(a);
+        a->mp3_n = 0;
+        a->mp3_oom = 0;
+        id = muse_voice_speak(a->c, voice, text, &sh, a);
+        if (id < 0) {
+            fprintf(stderr, "speak failed: %s\n", muse_strerror((int)id));
+            rc = (int)id;
+        } else {
+            rc = wait_for(a, &a->vdone, 60000);
+            if (rc != MUSE_OK) {
+                if (!a->vdone)
+                    muse_stream_cancel(a->c, id);
+                if (interrupted)
+                    return MUSE_ECANCELLED;
+            } else if ((rc = a->verr) != MUSE_OK) {
+                vreport(a, "VM speak");
+            } else if (a->mp3_oom) {
+                rc = MUSE_ENOMEM;
+            }
+        }
+    }
+    if (rc != MUSE_OK && use_https) {
+        if (use_vm)
+            fprintf(stderr, "* falling back to HTTPS TTS\n");
+        rc = tts_https(a, pf, s, voice, text);
+    }
+    return rc == MUSE_OK ? write_mp3(a) : rc;
+}
+
 static int usage(void)
 {
     fprintf(stderr,
@@ -682,6 +1280,14 @@ static int usage(void)
             "       muse-cli [-v] [-t FILE] send \"message\"\n"
             "       muse-cli [-v] [-t FILE] listen\n"
             "       muse-cli [-v] [-t FILE] history [N]\n"
+            "       muse-cli [-v] [-t FILE] [-f] dictate IN.wav|-\n"
+            "       muse-cli [-v] [-t FILE] [-o OUT.mp3|-] speak \"text\"\n"
+            "       muse-cli [-v] [-t FILE] [-f] [-o OUT.mp3|-] voice"
+            " IN.wav|-\n"
+            "voice: IN is WAV, or raw s16le 24 kHz mono on stdin; -f sends"
+            " audio faster than real time;\n"
+            "       MUSE_TTS=auto|vm|https, MUSE_OUTPUT_MODALITY"
+            " (default voice)\n"
             "session file: -t FILE, $MUSE_TOKEN_FILE or"
             " ~/.config/muse-cli/session\n"
             "without a session: MUSE_VM_ID, MUSE_GATEWAY_TOKEN"
@@ -704,6 +1310,7 @@ int main(int argc, char **argv)
     creds cr;
     muse_vm_list vms;
     muse_auth *au = NULL;
+    audio_src src;
     char gw_url[512], gw_vm[256];
     const char *tfile = NULL, *cmd;
     int i = 1, rc, never = 0, have;
@@ -711,6 +1318,7 @@ int main(int argc, char **argv)
     memset(&a, 0, sizeof a);
     memset(&sess, 0, sizeof sess);
     memset(&cr, 0, sizeof cr);
+    memset(&src, 0, sizeof src);
     vms.vms = NULL;
     vms.n = 0;
     for (; i < argc && argv[i][0] == '-'; i++) {
@@ -718,19 +1326,31 @@ int main(int argc, char **argv)
             a.verbose++;
         else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
             tfile = argv[++i];
+        else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
+            a.out_path = argv[++i];
+        else if (strcmp(argv[i], "-f") == 0)
+            a.fast = 1;
         else
             return usage();
     }
     if (i >= argc)
         return usage();
     cmd = argv[i];
+    a.txt = a.out_path && strcmp(a.out_path, "-") == 0 ? stderr : stdout;
     if (strcmp(cmd, "send") == 0 && i + 1 < argc && argv[i + 1][0]) {
-        a.mode = 0;
+        a.mode = M_SEND;
         a.text = argv[i + 1];
+    } else if (strcmp(cmd, "speak") == 0 && i + 1 < argc && argv[i + 1][0]) {
+        a.mode = M_SPEAK;
+        a.text = argv[i + 1];
+    } else if ((strcmp(cmd, "dictate") == 0 || strcmp(cmd, "voice") == 0) &&
+               i + 1 < argc && argv[i + 1][0]) {
+        a.mode = cmd[0] == 'd' ? M_DICTATE : M_VOICE;
+        a.in_path = argv[i + 1];
     } else if (strcmp(cmd, "listen") == 0) {
-        a.mode = 1;
+        a.mode = M_LISTEN;
     } else if (strcmp(cmd, "history") == 0) {
-        a.mode = 2;
+        a.mode = M_HISTORY;
         a.history_n = i + 1 < argc ? (unsigned)atoi(argv[i + 1]) : 10;
     } else if (strcmp(cmd, "login") != 0 && strcmp(cmd, "logout") != 0 &&
                strcmp(cmd, "vms") != 0) {
@@ -752,6 +1372,12 @@ int main(int argc, char **argv)
         return 1;
     }
     muse_posix_platform(&pf, a.verbose ? MUSE_LOG_INFO : MUSE_LOG_WARN);
+    /* read and convert the audio before connecting: fail early */
+    if (a.in_path && src_open(a.in_path, &src, a.verbose) != 0) {
+        session_clear(&sess);
+        muse_posix_tls_free(tls);
+        return 1;
+    }
 
     if (strcmp(cmd, "login") == 0 || strcmp(cmd, "logout") == 0 ||
         strcmp(cmd, "vms") == 0) {
@@ -767,6 +1393,15 @@ int main(int argc, char **argv)
         session_clear(&sess);
         muse_posix_tls_free(tls);
         return rc == MUSE_OK ? 0 : 1;
+    }
+
+    if (a.mode == M_SPEAK && getenv("MUSE_TTS") &&
+        strcmp(getenv("MUSE_TTS"), "https") == 0) {
+        /* HTTPS TTS only: no gateway connection needed */
+        rc = have == 0 ? run_speak(&a, &pf, &sess, a.text) : MUSE_EAUTH;
+        if (have != 0)
+            fprintf(stderr, "not logged in: run 'muse-cli login'\n");
+        goto out;
     }
 
     muse_config_init(&cfg);
@@ -805,7 +1440,9 @@ int main(int argc, char **argv)
             goto out;
         }
     }
-    session_clear(&sess);
+    /* speak/voice keep the session for the HTTPS TTS fallback */
+    if (a.mode != M_SPEAK && a.mode != M_VOICE)
+        session_clear(&sess);
     muse_posix_tls_transport(tls, &cfg.transport);
     cfg.get_credentials = get_creds;
     cfg.credentials_user = &cr;
@@ -815,7 +1452,14 @@ int main(int argc, char **argv)
         goto out;
     }
     muse_set_state_callback(a.c, on_state, &a);
-    signal(SIGINT, on_sigint);
+    {
+        /* no SA_RESTART: Ctrl-C must interrupt a blocking read */
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_sigint;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, NULL);
+    }
 
     rc = muse_connect_wait(a.c, 20000);
     if (rc != MUSE_OK) {
@@ -834,15 +1478,31 @@ int main(int argc, char **argv)
                 muse_vm_kind(a.c) == MUSE_VM_CONFIDENTIAL ? "confidential"
                                                           : "standard");
 
+    if (a.mode == M_DICTATE || a.mode == M_VOICE) {
+        rc = run_dictation(&a, &src);
+        if (rc != MUSE_OK)
+            goto out;
+        if (a.mode == M_DICTATE) {
+            printf("%s\n", a.transcript);
+            goto out;
+        }
+        fprintf(stderr, "you: %s\n", a.transcript);
+        a.text = a.transcript;
+    }
+    if (a.mode == M_SPEAK) {
+        rc = run_speak(&a, &pf, &sess, a.text);
+        goto out;
+    }
+
     /* newest seq, so the subscription only replays new events */
-    rc = (int)muse_chat_history(a.c, a.mode == 2 ? a.history_n : 1, 0, NULL,
-                                on_history, &a);
+    rc = (int)muse_chat_history(a.c, a.mode == M_HISTORY ? a.history_n : 1, 0,
+                                NULL, on_history, &a);
     if (rc < 0 || (rc = wait_for(&a, &a.got_history, 30000)) != MUSE_OK ||
         a.history_err) {
         rc = rc < 0 ? rc : a.history_err ? a.history_err : rc;
         goto out;
     }
-    if (a.mode == 2)
+    if (a.mode == M_HISTORY)
         goto out;
 
     memset(&h, 0, sizeof h);
@@ -858,12 +1518,17 @@ int main(int argc, char **argv)
     if (rc < 0 || (rc = wait_for(&a, &a.subscribed, 30000)) != MUSE_OK)
         goto out;
 
-    if (a.mode == 1) {
+    if (a.mode == M_LISTEN) {
         rc = wait_for(&a, &never, -1);
         goto out;
     }
     memset(&so, 0, sizeof so);
     so.timezone = getenv("MUSE_TIMEZONE");
+    if (a.mode == M_VOICE) {
+        const char *om = getenv("MUSE_OUTPUT_MODALITY");
+        so.dictation_used = 1;
+        so.output_modality = om ? om : "voice";
+    }
     rc = (int)muse_chat_send(a.c, a.text, &so, on_ack, &a);
     if (rc < 0) {
         fprintf(stderr, "send failed: %s\n", muse_strerror(rc));
@@ -878,6 +1543,14 @@ int main(int argc, char **argv)
                              on_cancelled, &a) > 0)
             (void)muse_poll(a.c, 2000);
     }
+    if (rc == MUSE_OK && a.mode == M_VOICE) {
+        if (!a.reply_n) {
+            fprintf(stderr, "no reply text to speak\n");
+            rc = MUSE_EPROTO;
+        } else {
+            rc = run_speak(&a, &pf, &sess, a.reply);
+        }
+    }
 
 out:
     if (a.c)
@@ -888,5 +1561,9 @@ out:
     }
     session_clear(&sess);
     muse_posix_tls_free(tls);
+    free(src.pcm);
+    free(a.transcript);
+    free(a.reply);
+    free(a.mp3);
     return rc == MUSE_OK ? 0 : 1;
 }

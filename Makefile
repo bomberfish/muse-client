@@ -89,7 +89,16 @@ $(CLI): examples/cli/muse-cli.c backends/posix/muse_posix.o $(LIB)
 
 cli: $(CLI)
 
-clean:
-	rm -f $(CORE_OBJS) $(LIB) $(TESTS) backends/posix/muse_posix.o $(CLI)
+# local mock gateway on a TCP port, for muse-cli end-to-end runs (POSIX)
+MOCK_GW_SERVER = tests/cli/mock_gw_server
+$(MOCK_GW_SERVER): tests/cli/mock_gw_server.c tests/mock_gw.c tests/mock_gw.h $(LIB)
+	$(CC) $(POSIX_STD) $(WARN) $(CFLAGS) -Iinclude -o $@ \
+	    tests/cli/mock_gw_server.c tests/mock_gw.c $(LIB)
 
-.PHONY: all check clean cli
+mock-gw: $(MOCK_GW_SERVER)
+
+clean:
+	rm -f $(CORE_OBJS) $(LIB) $(TESTS) backends/posix/muse_posix.o $(CLI) \
+	    $(MOCK_GW_SERVER)
+
+.PHONY: all check clean cli mock-gw

@@ -209,6 +209,26 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, VMS, True)
         if p == "/hatch/refresh_access_token": return self.reply(200, {"access_token": "ABRA-T2"})
         if p == "/hatch/logout": return self.reply(200, {})
+        if p == "/proton/hatch/voice/tts/stream":
+            if self.headers.get("Authorization") == "Bearer ABRA-EXPIRED":
+                return self.reply(401, {"type": "session_invalid"})
+            if self.headers.get("Accept") != "text/event-stream":
+                return self.reply(406, {"type": "notAcceptable"})
+            req = json.loads(body)
+            # fake "MP3": ID3 tag + the text, in deltas of 5 bytes
+            audio = b"ID3" + req.get("text", "").encode()
+            ev = b""
+            for i in range(0, len(audio), 5):
+                d = {"type": "tts.delta", "audio": base64.b64encode(audio[i:i+5]).decode()}
+                ev += b"data: " + json.dumps(d).encode() + b"\n\n"
+            ev += b'data: {"type":"tts.done"}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            for i in range(0, len(ev), 33):
+                c = ev[i:i+33]; self.wfile.write(b"%x\r\n%s\r\n" % (len(c), c))
+            self.wfile.write(b"0\r\n\r\n")
+            return
         self.reply(404, {"type": "notFound"})
     def do_GET(self): self.handle_any("GET")
     def do_POST(self): self.handle_any("POST")

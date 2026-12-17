@@ -17,3 +17,4 @@ docs/STATUS.md
 STATUS.md
 tests/test_auth
 tests/test_voice
+tests/cli/mock_gw_server
