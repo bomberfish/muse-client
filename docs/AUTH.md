@@ -118,8 +118,8 @@ Tests cover two things:
 - `tests/cli/mock_auth.py password` decrypts it with an independent
   pure-Python implementation.
 
-Whether the live server accepts the envelope is [B] until the first real
-login.
+A live login by the user (password route) has since gone through, so the
+server accepts the envelope.
 
 ### 1.2 Errors
 
@@ -127,6 +127,79 @@ Errors are ProblemDetails, `{type, title, detail, status, …}`. All 65
 `type` → category mappings were extracted from the binary. The library maps
 the ones a client can act on to `MUSE_AUTHERR_*`; see
 `muse_auth_error_name()`.
+
+### 1.3 Cross-check: Android APK and muse.ai web (Dec 2026)
+
+Both sources were read statically (see RECON.md §10). Tags: C confirms,
+X corrects, E extends. *shared* means every client meets it; *android* and
+*web* mean only that client does.
+
+- **C, shared.** Android's `HatchAuthClient` sends the same headers:
+  `Accept: application/json`, `X-API-Version: 1.0.0`, and the flow bearer
+  once it has one. Its Content-Type is
+  `application/json; charset=utf-8`. Android also bridges `datr`.
+- **C, shared.** The request bodies match §1 (Android serializers; the
+  web's BFF bodies mirror them):
+  - `confirm_password {auth_state, password, supports_account_selection,
+    supports_muse_link_transparency}`;
+  - `confirm_otp` adds `supports_reactivation`,
+    `supports_inactive_account_labels` and
+    `supported_disclosure_presentations`.
+
+  Our extra `false` flags are optional.
+- **C, shared.** The LoginResponse carries `abra_access_token,
+  abra_user_id, frl_access_token, frl_account_id, refresh_token`, plus the
+  routes in §2. The web also shows `auth_meta_session.{frl_access_token,
+  frl_account_id}`.
+- **C, shared.** The web uses the same `#PWD_BROWSER:5` envelope as §1.1:
+  sealed box plus AES-GCM with a zero IV and AAD = timestamp, the layout
+  `01|key_id|len16le|sealed|tag|ct`, and a 65535-byte cap on `sealed`.
+- **X, android.** Android encrypts passwords with the Facebook app
+  `#PWD_ENC`/`#PWD_FB4A` family instead, with the key fetched through a
+  Graph call. It also attests login and VM lease with an Android Keystore
+  key (`attestation_request {key_alias, challenge, request_id}`). Neither
+  is portable, and neither is needed: the browser envelope works, as the
+  live login showed.
+- **X, web.** muse.ai never calls `hatch-api.meta.ai/hatch/auth/*`
+  directly. It posts to a same-origin BFF,
+  `muse.ai/api/auth/native/<hyphenated-step>`, which sends these headers:
+  - `X-Hatch-CSRF-Token`
+  - `X-Hatch-Waterfall-Id`
+  - optional `X-Hatch-Activation-Source` and
+    `X-Hatch-Caa-Reg-Entry-Point`
+
+  Success is a redirect with a cookie session, so the page never holds
+  tokens. Gateway credentials come from `POST /api/hatch/token`. Neither
+  path is usable from another origin, which is why the WASM backend calls
+  the native endpoints itself (README, Backends).
+- **E, shared.** Routes the library does not use:
+  - `login_options`, `confirm_passkey`, `two_factor/security_key_options`
+  - `login_challenge/{start,confirm_code,confirm_password,confirm_passkey,
+    resend_code,select_challenge,try_another_way}`
+  - `password_recovery/*`, `register_completion(_linked)`
+  - `sso_exchange`, `dbl_login`, `silent_auth/result`, `cancel_deletion`
+  - `device_token/{mint,revoke}`
+
+  The web also gives exact passkey bodies (`login-options` → 
+  `passkey_request_options`, `confirm-passkey {passkey_response}`). They
+  still need WebAuthn on origin `https://muse.ai` (§3).
+- **E, shared.** ProblemDetails can also carry `display_detail`,
+  `checkpoint_url` and `onboarding_failure_code`. A 403 `regionNotSupported`
+  can come from send_otp.
+- **E, shared.** The full `fetch_vms` entry (Android) is `{vm_id,
+  vm_ws_url, vm_name, default, vm_type, vm_state, replace_attempt_id,
+  vm_notary_tokens, replaced_vm_id, migration_state,
+  migration_completed_at_ms}`, plus the per-VM `vm_auth_token`. Response
+  errors: `error_title`, `error_summary`, `backend_error_code`.
+- **E, android.** Identity:
+  - app id `4331325740476680`;
+  - UA `[FBAN/AuraForAndroid;…]`;
+  - Tigon device headers (`X-FB-Device-ID`, `X-Meta-USDID`, …);
+  - `x-request-id` on every call.
+
+  None of these are needed for the native flow here.
+- **No new information:** `/hatch/consent` (no Android caller; web only),
+  `/proton/login`, the refresh and ABRA exchange, and `x-app-id`.
 
 ## 2. LoginResponse routes and what the library does
 
@@ -201,5 +274,6 @@ login path. The Info.plist client tokens are not used.
 | State machine, all branches | tested against a scripted server (`tests/test_auth.c`), under ASan/UBSan and `leaks` |
 | `muse-cli` login, vms, refresh-on-401, logout | tested end to end against `tests/cli/mock_auth.py` over real sockets |
 | Password login (fallback, envelope, retries, 2FA chain) | tested offline: `tests/test_auth.c` and `mock_auth.py password`, envelope decrypted by both |
-| Live login against Meta | [B] pending; needs the account owner to type the email and the code or password. A live attempt reached send_otp, which asked for a password; that is what led to §1.1. |
-| Whether the server accepts our User-Agent and the minimal capability flags | [B] unverified until the live test |
+| Live login against Meta | done by the user with `muse-cli` (password route, then chat). An earlier attempt reached send_otp, which asked for a password; that is what led to §1.1. The one-time-code route has not been tried live. |
+| Whether the server accepts our User-Agent and the minimal capability flags | accepted on the password route |
+| Same flow from the browser (`backends/wasm` demo) | tested against `mock_auth.py password` in headless Chrome; not tried live |

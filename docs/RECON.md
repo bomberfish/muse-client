@@ -8,6 +8,8 @@ Sources:
 
 Muse.app itself was not modified. No credentials appear in this document.
 
+§10 cross-checks this report against two later sources, both read statically: the Android APK and the public muse.ai web bundle (December 2026).
+
 Tags:
 - **[K]** known: read directly from code.
 - **[V]** verified: implemented here and cross-checked.
@@ -197,7 +199,7 @@ The gateway needs three things: a `vm_id`, a **VM gateway auth token**, and opti
 - **Web:** POST `/api/hatch/token` `{vmAddress, vmName?, force_refresh?}` returns `{token, notary_token}`. This depends on the web session cookie at the Meta web origin.
 - **Native:** Meta login yields an FRL token. POST `https://api.meta.ai/proton/login` exchanges it for an ABRA access token, and `hatch-api.meta.ai /hatch/fetch_leased_vm` then returns the VM endpoint, the gateway token and `vm_notary_tokens`. The native app keeps these in the Keychain; **this library does not read the Keychain**.
 
-**Decision (revised).** An earlier version of this section said the library would not implement Meta login. That is superseded. The native one-time-code login (consent → start → send_otp → confirm_otp → [2FA / account selection] → tokens → proton/login → fetch_vms) is now in the core as `muse_auth`; see [AUTH.md](AUTH.md). The library still never stores credentials: tokens are returned to the embedder, and the gateway credentials still reach the client through the `get_credentials` callback. Password login, passkeys and browser checkpoints are not implemented (AUTH.md §3). The VM lookup the app uses is `GET /hatch/fetch_vms?notary_token=true`, which never leases or changes a VM.
+**Decision (revised).** An earlier version of this section said the library would not implement Meta login. That is superseded. The native one-time-code login (consent → start → send_otp → confirm_otp → [2FA / account selection] → tokens → proton/login → fetch_vms) is now in the core as `muse_auth`; see [AUTH.md](AUTH.md). The library still never stores credentials: tokens are returned to the embedder, and the gateway credentials still reach the client through the `get_credentials` callback. Password login was added later (AUTH.md §1.1). Passkeys and browser checkpoints are not implemented (AUTH.md §3). The VM lookup the app uses is `GET /hatch/fetch_vms?notary_token=true`, which never leases or changes a VM.
 
 - **[B]** Confidential VMs also need the 32-byte `rvKey`, which is derived from the user's recovery secret or passkey. Unless the embedder supplies it, the library supports **standard VMs only**.
 - **[G]** A standard VM accepts msg1 `{1: nonce}` with an empty msg3. That is what the code does, but it has not been tested live yet.
@@ -213,7 +215,7 @@ The gateway needs three things: a `vm_id`, a **VM gateway auth token**, and opti
 
 **"Voice lite"** works entirely over the Noise channel:
 - **Speech recognition:** `voice.dictation`, POST `/api/voice/dictation?sample_rate_hz=24000`. The request body streams PCM16 as BodyChunks, and the response is NDJSON (`partial` / `final` / `error` / `session`).
-- **Text-to-speech:** `voice.speak`, POST `/api/voice/speak` `{voice_id,text,format:"mp3",stream:true}`, returns binary `audio/mpeg` of at most 4 MiB. Decoding MP3 would need a vendored public-domain decoder (minimp3), or a PCM format, if the server offers one **[G]**.
+- **Text-to-speech:** `voice.speak`, POST `/api/voice/speak` `{voice_id,text,format:"mp3",stream:true}`, returns binary `audio/mpeg` of at most 4 MiB. Decoding MP3 would need a vendored public-domain decoder (minimp3), or a PCM format. The Android client shows that `format:"pcm16"` exists (§10.4, VOICE.md §9).
 - **[B]** The web UI uses `voice.dictation` only for confidential VMs; standard VMs use Voyager, which needs a Meta token. Whether standard VMs serve dictation will only be known from a live test.
 - Voyager speech recognition: `wss://shortwave.meta.ai/voyager/v1/asr/duplex`. The first JSON frame carries `audioEncoding:"PCM_16KHZ"` and a Meta access token; audio follows as binary PCM16 at 16 kHz. Not implemented; native uses the ABRA token for it.
 - HTTPS TTS fallback: `POST https://api.meta.ai/proton/hatch/voice/tts/stream` (ABRA bearer, SSE of base64 MP3 deltas).
@@ -236,3 +238,123 @@ The gateway needs three things: a `vm_id`, a **VM gateway auth token**, and opti
 - Credentials.
 
 **Portability tradeoff.** WSS requires TLS, and TLS cannot be avoided because the ingress is HTTPS-only. The core never touches TLS. The POSIX example will either shell out to a TLS tunnel (`openssl s_client` / `stunnel`) or link an optional TLS library behind the transport interface. Embedders on old platforms provide their own TLS (or a TLS-terminating proxy).
+
+## 10. Cross-check: Android APK and the muse.ai web bundle (Dec 2026)
+
+Both sources were read statically only: no logins, no API calls, and nothing was executed.
+- **APK:** `com.facebook.aura` 20.0.0.26.143, read with unzip, jadx and `strings`. Field names come from kotlinx.serialization serializers, so they are reliable despite R8 obfuscation.
+- **Web:** the public muse.ai bundle, build `0d81a07a`, built 2026-12-17. It covers 16 public pages and the 442 code chunks reachable from them. Source maps return 404, and logged-in routes return 401.
+
+Working notes, with file and offset evidence, are outside the repository (`~/muse-re/notes_apk.md`, `~/muse-re/notes_web2.md`).
+
+Tags:
+- **C** confirms this report, **X** corrects it, **E** extends it.
+- **shared**: the backend or the VM protocol, which every client must match.
+- **android** / **web**: only that client's identity or platform plumbing.
+
+**Verdict.** The APK speaks the same protocol as the Mac app:
+- the same hosts and `/hatch/*` API;
+- the same `/v1/noise` ingress and `hatch.noise-auth.*` labels;
+- the same JSON-RPC methods and daemon paths.
+
+Nothing in either source contradicts the wire format this library implements. Two items do change shipped behaviour or docs: the gateway `app_id` is per platform (keep `endo-macos`), and TTS can return PCM16 (VOICE.md §4).
+
+### 10.1 Gateway and Noise
+
+- **C, shared.** Both sources use the ingress `wss://hatch.metaaivm.com/v1/noise` with `vm_id` of at most 255 characters (§2).
+  - Web query order: `vm_id, auth_token, [notary_token], app_id, app_version, request_id`.
+  - Both have a debug-only `atod_token` parameter.
+- **X, per platform.** `app_id` differs by client:
+  - Mac: `endo-macos`.
+  - Web: `hatch-web` (`NEXT_PUBLIC_ABRA_APP_ID`), with `app_version` the literal `"2"`.
+  - Android: the numeric `4331325740476680`, with `app_version=20.0.0.26.143`.
+  - So the server accepts per-platform ids. This library keeps `endo-macos`.
+  - Android sends no `request_id` query parameter. It sends an `X-Gateway-Connect-Attempt-Id` header instead.
+- **C, shared.** Android uses `Noise_XX_25519_AESGCM_SHA256` and the labels `hatch.noise-auth.{key,client-proof,vm-proof}` (§3), and its framer error names match the chunk rules in §4:
+  - `oversize_reassembly`, `duplicate_chunk`, `total_chunks_mismatch`;
+  - `chunk_index_out_of_range`, `max_pending_assemblies`.
+- **E, shared.** Android also has a post-quantum hybrid profile, `Noise_NXhfs+skem1_448+MLKEM768_AESGCM_SHA512`. It is absent from the Mac strings and the web bundle.
+  - It is negotiated with the `X-Hatch-Noise-Profile` and `X-Hatch-Noise-Profile-Refusal` headers.
+  - New labels: `hatch.noise-auth.hybrid.{key,attestation,proof}.v1`.
+  - Rule strings: "device credentials need the pq1 profile" and "pq1 takes private auth or device credentials, not both".
+  - XX remains valid for token-authenticated clients. **Risk:** a future server could refuse XX for some profiles. The refusal header is the thing to watch for.
+- **E, shared.** zstd body compression is real (§5). Native error names include `noise.zstd_{encode,decode}_failed` and `noise.unsupported_content_encoding`.
+  - Stream errors: `noise.{unknown_stream_id, stale_stream_id, stream_idle_timeout}`.
+  - Header: `x-noise-connection-id`.
+- **E, shared, CVM only.**
+  - Android's private auth sends `{notaryEndorsement, rvKey[32], hostData, chipBindingPolicy}`, with `host_data = HMAC-SHA256(K_rv, "hatch:cvm-host-data:v1")`. The same label is in the Mac strings.
+  - The web derives `Krv = HKDF-SHA256(recovery secret (32 B), salt empty, info "hatch:rv-luks:v1:<vm_id>")`. It is probably the msg3 `rvKey` **[G]**.
+  - Web notary tokens that start with `delegation.` are endorsed with a per-VM signing key before dialling. The endorse algorithm is not in the public bundle **[B]**.
+  - This library still refuses CVMs unless the embedder supplies `attest` and `rv_key`.
+- **E, shared.** The notary-token expiry rule, from the web:
+  - Split the token on `.` and base64url-decode segment 2 as JSON.
+  - Read `restrictions[]` for `timeout:<secs>`, an absolute epoch in seconds.
+  - Refresh 60 s before that time. With fewer than 3 segments, the expiry is unknown.
+- **No new information:** close codes 4001–4011 (Android maps errors by string, not by code), the msg1/msg2/msg3 payload encodings, and the ServiceFrame layout. Neither public source shows these; on Android they are in native code.
+
+### 10.2 Chat
+
+- **C, shared.** The web method table has 432 entries and keeps every shape in §5–§6.
+  - The delta reducer handles `message_start, text_append, message_done, tool_start, tool_done, placeholder, presentation`.
+  - Android's delta kinds add `agent_start, agent_done, message_removed, thinking_append, tool_progress, block_done, marker, user_message`.
+- **E, shared.** Android's `chat.subscribe` params are `{session_id, after_stream_seq, after_chat_event_seq, replay_limit:500, capabilities}`. Its capabilities are:
+  - `delta_stream`, `status_narration`, `chat_cancel`;
+  - `custom_reactions`, `custom_reactions_facebook_thumbs_up_v1`;
+  - `voice_user_live_transcript`, `voice_realtime_event_opt_out`.
+  
+  This library keeps the Mac pair, `chat_cancel, delta_stream`.
+- **E, shared.** Android's `chat.stream` body adds `in_reply_to` and `metadata.{mobile_app_session_id, client_send_timing}`, with a 4 MiB projected limit.
+  - Its stream-0 plaintext envelope adds `connection_attempt_id` and `accept_language`.
+- **E, shared.** 32 methods were added since the Mac snapshot, including:
+  - `meetings.*`, `voice.mic_status`, `voice.avatar_video.prepare`;
+  - `sharing.seal`, `wallet.*`, `appointments.*`, `experiences.*`, `muse_games.*`.
+
+  The web build drops the explicit `maxResponseBytes` limits on `chat.subscribe`/`chat.history`. Android adds the error `vm_chat_subscribe_ack_timeout`.
+- **No new information:** chat request and response bodies beyond the above; uploads (`fs.write` chunks still valid; Android also uses multipart `fs/upload`).
+
+### 10.3 Auth and VM lookup
+
+Details are in AUTH.md §1.3. In short:
+- **C, shared:** the native request shapes and headers.
+- **X, web:** the web never calls `hatch-api.meta.ai/hatch/auth/*`. It uses a same-origin BFF at `muse.ai/api/auth/native/<step>`, where a cookie session replaces the tokens.
+- **E, shared:** more routes, and the full `fetch_vms` entry schema.
+
+### 10.4 Voice
+
+Details are in VOICE.md §9. In short:
+- **X, shared:** `voice.speak` and HTTPS TTS accept `pcm16`, not only MP3.
+- **E, shared:** Android picks the VM dictation engine only for confidential VMs, which is consistent with the open [B].
+- **E, shared:** the Voyager message vocabulary, and about 20 more `api/voice/*` paths.
+
+### 10.5 Other extensions (not used by this library)
+
+- **E, shared.** Encrypted CVM push (Android):
+  - The envelope is `{header, nonce, ciphertext}`, encrypted with AES-GCM.
+  - The key comes from the CVM rv_key with label `hatch:push:v1`, and the AAD is `hatch:push:aad:v1`.
+  - The header is `{vm_id, device_id, notification_id, key_epoch, issued_at_ms, expires_at_ms, type}`.
+- **E, web.** Peer-invite short links:
+  - The format is `/p/<id16>#<key22>`.
+  - The sealed blob comes from `/api/hatch/peer-invite-short-link` and is AES-128-GCM with AAD `muse.invite.short.v1|<id>`. The result becomes a `/peer/accept` invite code.
+- **E.** More hosts:
+  - from Android: `api.muse.ai`, `graph.meta.ai/graphql`, `rupload.meta.ai`, and an OHTTP relay and config on `fastly-edge.com` (paired with `/hatch/v1/acs/issue_token`);
+  - from the web: `voice.museai.com`, listed as a trusted embed origin.
+
+### 10.6 Embedded secrets: locations only
+
+No values were extracted, copied or used.
+
+**Android:**
+- `appid/AuraAppId.java` (`getAppClientToken()`): an app client token.
+- `appid/AuraClientToken.java` and `appid/AuraAccessToken.java`: logged-out `AR|…` / `FRL|…` access-token strings.
+- `resources.arsc`: Firebase resources (`google_api_key`, `google_crash_reporting_api_key`, `google_app_id`, `gcm_defaultSenderId`, `project_id`, `firebase_database_url`).
+- No private keys were found in the Java code or the native libraries.
+
+**Web:**
+- No secrets were found in the code chunks. The scans looked for:
+  - FB app tokens, `AIza…` keys, JWTs and Sentry DSNs;
+  - Stripe and Mapbox keys;
+  - literal `*token/*key/*secret` assignments.
+- `CONNECT_API_KEY` in one chunk is a page-name constant, not a key.
+- The legal pages `/privacy` and `/terms` carry per-response anti-CSRF tokens (`LSD`, `ajaxpipe_token`, `DTSGInitialData`). These are ephemeral session values, not client secrets.
+
+**Use in this library:** none. The library uses none of these, just as it does not use the Mac Info.plist client tokens.

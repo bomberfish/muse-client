@@ -2,7 +2,8 @@
 
 This document records what was reverse engineered about voice and what the
 library implements. Sources: the macOS app binary (IDA, on a copy) and the
-web bundle that ships inside it. Offsets refer to those files; addresses
+web bundle that ships inside it. §9 cross-checks the Android APK and the
+public muse.ai bundle (December 2026). Offsets refer to those files; addresses
 are arm64 virtual addresses. No credentials appear here.
 
 Tags:
@@ -277,9 +278,14 @@ Core (C89, no I/O): `include/muse/muse_voice.h`.
 
 ### MP3 tradeoff
 
-TTS comes back only as MP3. No PCM format was found in either client;
-`format` is always `"mp3"`. Decoding MP3 in the core would mean vendoring
-a decoder:
+The Mac app and its web bundle only ever ask for MP3 (`format:"mp3"`).
+The Android client also asks for `format:"pcm16"` (§9), so the claim made
+here earlier, that no PCM format exists, was wrong. The library still asks
+for MP3 because that is the only format seen from the clients this one
+imitates, and PCM16 on `voice.speak` has not been tested. Switching later
+would need two changes: a `format` option, and accepting a non-MP3
+content type (whose value is unknown). The core could then hand out PCM
+with no decoder. Decoding MP3 in the core would mean vendoring a decoder:
 - minimp3 is public domain but C99 and not `-pedantic` C89 clean;
 - a C89 port is a large job.
 
@@ -323,3 +329,86 @@ say -o in.wav --data-format=LEI16@24000 "What is the capital of France?"
 # microphone (Ctrl-C to stop talking):
 rec -q -t raw -r 24000 -e signed -b 16 -c 1 - | ./examples/cli/muse-cli -v voice -
 ```
+
+## 9. Cross-check: Android APK and muse.ai web (Dec 2026)
+
+Both sources were read statically (RECON.md §10). Tags: **C** confirms,
+**X** corrects, **E** extends. Everything below is *shared* (the VM or
+backend protocol) unless it is marked *android*.
+
+**Dictation**
+- **C.** The web bundle keeps `voice.dictation` as POST
+  `/api/voice/dictation?sample_rate_hz=…` (`noiseOnly`).
+  - Android's `VmDictationClient` sends `sample_rate_hz`.
+  - Its events are `{type, text, code, message}`, with code
+    `session_cap`.
+  - It distinguishes these outcomes: final, closed_without_final,
+    open_timeout and malformed_stream.
+  
+  This matches §2 and the library's `on_done` codes.
+- **E, consistent with [B].** Android's `DictationEngineSelector` picks
+  the engine by VM type:
+  - A **standard VM** uses Voyager, or on-device recognition when
+    offline.
+  - A **confidential VM** with the gateway up uses the **VM** engine.
+    After a VM failure it falls back to Voyager for 300 s.
+
+  The rule is the same as the Mac and web clients (§2). No client sends a
+  standard VM's audio to `voice.dictation`, so the open [B] stays open.
+
+**Speech synthesis**
+- **C.** `voice.speak` is unchanged on the web: media channel, binary,
+  4 MiB, 20 s request and 30 s idle timeouts.
+  - Android's `VoiceSpeakRequestJson` is `{text, format, stream, voice_id,
+    engine}`.
+- **X.** `format` is `mp3 | pcm16`, and §8 has been corrected.
+  - Android's designed voices send `{text, voice_id, format:"pcm16",
+    engine:"designed"}`.
+  - Android decodes MP3 as 24 kHz mono.
+- **X / E.** HTTPS TTS (§5) is the same URL. Android's request differs
+  from the Mac one:
+  - body `{voice_id, text, audio_format:"pcm16"}`;
+  - frames `{type, audio}` with `tts.delta`, `tts.done` and `[DONE]`;
+  - a resend after 3 s, giving up at 20 s.
+
+  So the endpoint serves PCM16 as well as MP3. This library asks for MP3,
+  like the Mac app.
+
+**Voyager (§3)**
+- **C.** The host is `shortwave.facebook.com`. The *android* model is
+  `prod_hatch_android`; the Mac uses `prod_hatch_macos`.
+- **E.** Encodings `PCM_24KHZ / PCM_16KHZ / OGG_OPUS`, and modes
+  `ENDPOINTING / PUSH_TO_TALK`.
+- **E.** The handshake is `{mode, authorization{accessToken},
+  audioEncoding, model, languageBias}`.
+- **E.** Server messages:
+  - `transcript{transcript, final, audioProcessedMs}`
+  - `speechStart` / `speechEnd {turnId, audioProcessedMs}`
+  - `speechComplete{transcript, turnId}`
+  - `audioProgress`
+  - `error`
+
+  The client ends with `endStream`.
+
+**Other voice paths and settings**
+- **E.** More daemon paths (Android): `api/voice/{available-voices,
+  catalog, catalog/filters, mic-status, playback-status, pipeline-profile(s),
+  calls/preview-voice, calls/appearance, announcement, onboarding/reset}`.
+  - `available-voices` returns `{voices, suggested, sample_line,
+    onboarding_line, current{voice_id, voice_name}}`.
+  - Catalog entries are `{id, name, gender, accent, tone, source,
+    is_selected}`.
+- **E.** Web additions: `voice.mic_status` (POST `/api/voice/mic-status`,
+  body unknown) and `voice.avatar_video.prepare`.
+- **C.** Chat metadata `thread_is_dictation_used` and `output_modality`
+  (§6) also appear on Android.
+  - So does `runtime.user_live_transcript`, which goes with the
+    `voice_user_live_transcript` subscribe capability.
+- **C / E.** Calls (§7) are confirmed: `voice.calls.join` over the
+  gateway, then Meta rsys/WebRTC on Android.
+  - Join params: `{payload_b64, rtc_session_id, thread_id, device,
+    device_id, call_media_type, enable_media_to_cosmos, …}`.
+  - Receipt: `{ok, call_media_type, audio_only_reason, …}`.
+- **No new information:** the WebRTC and Opus parameters (stock strings
+  only), the voice gate names (the web hashes its flags), and the
+  `hatch_web:hatch_voice_id` override (not in the new web bundle).
