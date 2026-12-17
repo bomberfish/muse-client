@@ -25,3 +25,4 @@ examples/wasm/muse_demo.wasm
 examples/wasm/vendor/
 tests/wasm/test_wasm.mjs
 tests/wasm/test_wasm.wasm
+tests/bearssl/test_bearssl

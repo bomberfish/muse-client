@@ -119,6 +119,37 @@ win32-check: $(MOCK_GW_SERVER)
 	sh tests/win32/run.sh x86_64
 	sh tests/win32/run.sh i686
 
+# ---- optional BearSSL backend (TLS 1.2 over your byte transport) --------
+# backends/bearssl is C89; the vendored BearSSL 0.6 (third_party/bearssl,
+# MIT) needs C99 and is built by its own Makefile with its own flags.
+#   make bearssl          third_party/bearssl/build/libbearssl.a + backend
+#   make bearssl-check    offline tests + local openssl/socat runs
+BEARSSL_DIR    = third_party/bearssl
+BEARSSL_LIB    = $(BEARSSL_DIR)/build/libbearssl.a
+BEARSSL_CFLAGS = -W -Wall $(CFLAGS)
+BEARSSL_TEST   = tests/bearssl/test_bearssl
+
+$(BEARSSL_LIB):
+	cd $(BEARSSL_DIR) && $(MAKE) lib CC="$(CC)" CFLAGS="$(BEARSSL_CFLAGS)" \
+	    AR="$(AR)" LDDLL="$(CC)" LD="$(CC)"
+
+backends/bearssl/muse_bearssl.o: backends/bearssl/muse_bearssl.c \
+                                 backends/bearssl/muse_bearssl.h
+	$(CC) $(ALLCFLAGS) -Ibackends/bearssl -I$(BEARSSL_DIR)/inc \
+	    -c backends/bearssl/muse_bearssl.c -o $@
+
+$(BEARSSL_TEST): tests/bearssl/test_bearssl.c backends/bearssl/muse_bearssl.o \
+                 tests/mock_gw.c tests/mock_gw.h $(BEARSSL_LIB) $(CORE_OBJS)
+	$(CC) $(ALLCFLAGS) -Ibackends/bearssl -I$(BEARSSL_DIR)/inc -o $@ \
+	    tests/bearssl/test_bearssl.c tests/mock_gw.c \
+	    backends/bearssl/muse_bearssl.o $(CORE_OBJS) $(BEARSSL_LIB) $(LDFLAGS)
+
+bearssl: $(BEARSSL_LIB) backends/bearssl/muse_bearssl.o
+
+bearssl-check: $(BEARSSL_TEST) $(MOCK_GW_SERVER)
+	./$(BEARSSL_TEST)
+	sh tests/bearssl/run.sh
+
 # ---- optional browser backend (Emscripten + libcurl.js), C89 -------------
 #   make wasm            (emcc on PATH, e.g. after: source emsdk_env.sh)
 #   make wasm-check      (headless Chrome against local mocks; see
@@ -166,6 +197,8 @@ clean:
 	rm -f $(CORE_OBJS) $(LIB) $(TESTS) backends/posix/muse_posix.o $(CLI) \
 	    $(MOCK_GW_SERVER) backends/win32/muse_win32.o $(WIN32_TEST) \
 	    $(WASM_OUT) examples/wasm/muse_demo.wasm $(WASM_TEST) \
-	    tests/wasm/test_wasm.wasm
+	    tests/wasm/test_wasm.wasm backends/bearssl/muse_bearssl.o \
+	    $(BEARSSL_TEST) $(BEARSSL_LIB) $(BEARSSL_DIR)/build/obj/*.o
 
-.PHONY: all check clean cli mock-gw win32 win32-check wasm wasm-check
+.PHONY: all check clean cli mock-gw win32 win32-check wasm wasm-check \
+        bearssl bearssl-check

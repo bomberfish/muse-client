@@ -45,6 +45,7 @@ sh tests/cli/voice_e2e.sh   # muse-cli voice runs against the mocks (needs sox)
 make win32 CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar \
      RANLIB=x86_64-w64-mingw32-ranlib   # Win32 backend + its test .exe
 make win32-check     # mingw x86_64 + i686 builds, tests under Wine
+make bearssl-check   # vendored BearSSL + backends/bearssl, offline and local TLS tests
 ```
 
 You can override `CC`, `CFLAGS`, `AR` and `RANLIB`. The Makefile is
@@ -286,7 +287,7 @@ trust store.
 |---|---|---|---|---|
 | `backends/posix` | done; used by `muse-cli`, live-tested | mbedTLS 4.x, TLS 1.2/1.3 | `/dev/urandom`, `CLOCK_MONOTONIC` | C99 (mbedTLS headers) |
 | `backends/win32` | done; tested under Wine against local TLS servers and the mock gateway, not yet on real Windows or the live service | Schannel: TLS 1.2, plus 1.3 through `SCH_CREDENTIALS` where the OS has it; chain and host name checked with CryptoAPI | `BCryptGenRandom` (CryptGenRandom fallback), `QueryPerformanceCounter` (GetTickCount64/GetTickCount fallback) | C89; mingw-w64 and MSVC |
-| `backends/bearssl` | planned; BearSSL is not vendored | BearSSL over a caller-provided byte transport, no malloc | from the host | C89 |
+| `backends/bearssl` | done; tested offline (in-process BearSSL server) and against local openssl/socat and the mock gateway, not yet against the live service | [BearSSL](https://bearssl.org/) 0.6 (vendored, MIT): TLS 1.2 only, ECDHE + AEAD suites; chain and host name checked against anchors you add | from the host (callbacks) | C89 backend; BearSSL itself needs C99 |
 | `backends/wasm` | done; tested in headless Chrome against the mocks through a local Wisp proxy, TLS handshake with the real hosts checked, no live login yet | inside [libcurl.js](https://github.com/ading2210/libcurl.js/) (libcurl + mbedTLS in WASM, Mozilla CA bundle, host name checked); TCP via a Wisp proxy | `crypto.getRandomValues`, `performance.now`, `Date.now` | C89 + Emscripten JS library |
 
 **Win32 notes.** Needs Windows 7 or later: Schannel has no TLS 1.2
@@ -301,6 +302,45 @@ under Wine in a throwaway prefix:
 - refusal of a certificate from a foreign CA and of a wrong host name;
 - a full Noise + chat session against the mock gateway, over `ws://` and
   over `wss://` (socat terminates TLS).
+
+**BearSSL.** `backends/bearssl` is a TLS layer, not a whole platform,
+for systems without a usable TLS stack (embedded boards, old Unix, retro
+targets). You give it a plain byte-stream `muse_transport` (TCP or any
+reliable link), a random callback, and optionally a millisecond clock and
+the wall time. It returns a TLS STREAM transport for the core. It does no
+malloc, file, socket or OS calls. The caller hands it one block of memory
+(`muse_bearssl_tls_size(max_anchors)`: about 50 KB for 8 anchors, most
+of it BearSSL's 33 KB record buffer) and adds trust anchors as PEM text
+(`muse_bearssl_tls_add_pem`) or as BearSSL anchor arrays, for example from
+`brssl ta`. So its interface differs from the shared one above: there is
+no CA file and no `_platform` function. The tradeoffs:
+- TLS 1.2 only, because BearSSL has no TLS 1.3. The service's ingress
+  accepts TLS 1.2 today; if it ever goes 1.3-only, this backend stops
+  working.
+- BearSSL 0.6 (2018) is the latest release. Upstream development has
+  been slow since then.
+- The vendored library needs C99 (`stdint.h`, `inline`), so it is built
+  with its own Makefile and flags (`make bearssl`). The backend itself is
+  C89 and maps `inline` for C89 compilers.
+- Without a `unix_time` hook, certificate dates use BearSSL's own clock
+  (`time()` or `GetSystemTimeAsFileTime`). Where neither exists, every
+  certificate is refused.
+- Revocation is not checked, as in the other backends.
+
+`make bearssl-check` runs `tests/bearssl/test_bearssl` and
+`tests/bearssl/run.sh`. They cover:
+- PEM import: bundles, a missing final newline, bad and truncated input,
+  running out of room;
+- an in-process BearSSL server on a memory pipe with the upstream sample
+  EC and RSA chains: the handshake, a 100 KB echo through 7-byte reads,
+  close_notify, reconnect and a tampered record;
+- refusal of a foreign CA, no anchors, a wrong host name, expired and
+  not-yet-valid certificates, a static-RSA-only server, a failed random
+  callback and a handshake timeout;
+- Noise + chat through the mock gateway on the pipe;
+- over real TCP: TLS 1.2 echo with `openssl s_server` (EC and RSA keys),
+  refusal of a foreign CA, a wrong host name and a TLS 1.3-only server,
+  and Noise + chat via socat and `mock_gw_server`.
 
 **WASM.** `backends/wasm` runs the unchanged C89 core in the browser
 (Emscripten). A plain browser cannot reach the service directly:
@@ -458,6 +498,8 @@ WebSocket upgrade to the gateway. Tradeoffs:
   fallback and token refresh.
 - `tests/win32/run.sh` (`make win32-check`): the Win32 backend under
   Wine (see [Backends](#backends)).
+- `tests/bearssl/test_bearssl`, `tests/bearssl/run.sh` (`make
+  bearssl-check`): the BearSSL backend (see [Backends](#backends)).
 - `tests/wasm/run.sh` (`make wasm-check`): the WASM backend and the demo
   page in headless Chrome (see [Backends](#backends)).
 
