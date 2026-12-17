@@ -65,4 +65,27 @@ int mu_gcm_decrypt(const mu_gcm *g, const mu_u8 iv[12],
 int mu_x25519(mu_u8 out[32], const mu_u8 scalar[32], const mu_u8 point[32]);
 void mu_x25519_base(mu_u8 pub[32], const mu_u8 scalar[32]);
 
+/* ---- NaCl / libsodium-compatible pieces (mu_nacl.c) -------------------- */
+/* Unkeyed BLAKE2b, outlen 1..64. */
+void mu_blake2b(mu_u8 *out, size_t outlen, const void *data, size_t n);
+void mu_hsalsa20(mu_u8 out[32], const mu_u8 in[16], const mu_u8 key[32]);
+void mu_poly1305(mu_u8 out[16], const mu_u8 *in, size_t n,
+                 const mu_u8 key[32]);
+/* XSalsa20-Poly1305, libsodium "easy" layout: out = tag(16) || ct(n). */
+void mu_secretbox(mu_u8 *out, const mu_u8 *m, size_t n,
+                  const mu_u8 nonce[24], const mu_u8 key[32]);
+/* in = tag || ct, n >= 16; out gets n - 16 bytes. 0 or -1 (bad tag). */
+int mu_secretbox_open(mu_u8 *out, const mu_u8 *c, size_t n,
+                      const mu_u8 nonce[24], const mu_u8 key[32]);
+
+/* crypto_box_seal: out (n + MU_SEAL_OVERHEAD bytes) = epk || tag || ct,
+ * with the ephemeral secret esk supplied by the caller (32 random bytes).
+ * Returns 0, or -1 for a degenerate public key. */
+#define MU_SEAL_OVERHEAD 48
+int mu_box_seal(mu_u8 *out, const mu_u8 *m, size_t n, const mu_u8 pk[32],
+                const mu_u8 esk[32]);
+/* Inverse (tests and mocks): out gets n - MU_SEAL_OVERHEAD bytes. */
+int mu_box_seal_open(mu_u8 *out, const mu_u8 *c, size_t n,
+                     const mu_u8 pk[32], const mu_u8 sk[32]);
+
 #endif

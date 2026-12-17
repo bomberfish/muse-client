@@ -147,12 +147,101 @@ static void test_x25519(void)
           "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
 }
 
+/* Sealed-box vectors were generated with libsodium 1.0.x (crypto_box_easy
+ * with the sealed-box nonce, fixed ephemeral key; crypto_box_seal). */
+static void test_nacl(void)
+{
+    mu_u8 key[32], out[64], m[300], rsk[32], rpk[32], esk[32], c[300];
+    mu_u8 two[64], nonce[24], back[300], rs[80];
+    int i;
+
+    mu_blake2b(out, 64, "abc", 3);
+    check("blake2b-512 abc", out,
+          "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1"
+          "7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923");
+    mu_blake2b(out, 24, "", 0);
+    check("blake2b-192 empty", out,
+          "ab3b5331a7135ed50d0f182d026e60abdb3646fd51bcf8a3");
+    for (i = 0; i < 300; i++)
+        m[i] = (mu_u8)i;
+    mu_blake2b(out, 24, m, 300);
+    check("blake2b-192 300 bytes", out,
+          "9578dc6cb3a8a67f3dff7cb74bb6c1f18c713bb608888097");
+    mu_blake2b(out, 64, m, 128);
+    check("blake2b-512 one block", out,
+          "2319e3789c47e2daa5fe807f61bec2a1a6537fa03f19ff32e87eecbfd64b7e0e"
+          "8ccff439ac333b040f19b0c4ddd11a61e24ac1fe0f10a039806c5dcc0da3d115");
+    mu_blake2b(out, 64, m, 129);
+    check("blake2b-512 block+1", out,
+          "f59711d44a031d5f97a9413c065d1e614c417ede998590325f49bad2fd444d3e"
+          "4418be19aec4e11449ac1a57207898bc57d76a1bcf3566292c20c683a5c4648f");
+
+    unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b",
+          key);
+    mu_poly1305(out, (const mu_u8 *)"Cryptographic Forum Research Group", 34,
+                key);
+    check("poly1305 rfc8439", out, "a8061dc1305136c6c22b8baf0c0127a9");
+
+    for (i = 0; i < 32; i++) {
+        rsk[i] = (mu_u8)(0x40 + i);
+        esk[i] = (mu_u8)(0x90 + 3 * i);
+    }
+    for (i = 0; i < 200; i++)
+        m[i] = (mu_u8)(i * 7 + 1);
+    mu_x25519_base(rpk, rsk);
+    check("seal: recipient pk", rpk,
+          "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a");
+    mu_x25519_base(two, esk);
+    memcpy(two + 32, rpk, 32);
+    mu_blake2b(nonce, 24, two, 64);
+    check("seal: nonce", nonce,
+          "2b0b0d3ea802c3de27e9c4a266e7006d1467cb3b16de66d9");
+    if (mu_box_seal(c, m, 32, rpk, esk) != 0)
+        failures++;
+    check("seal: 32-byte message", c + 32,
+          "3c9b76aa71141c961aa498be3b2259b73201ec0ea1030e0a7902af248ca0f9bf"
+          "ead59a7b145acb80d1924c95027d5ba1");
+    if (memcmp(c, two, 32) != 0) {
+        printf("FAIL seal: epk\n");
+        failures++;
+    }
+    mu_box_seal(c, m, 200, rpk, esk);
+    check("seal: 200-byte tag", c + 32, "6aa72b0792ac78cdfdb26590537eef49");
+    check("seal: 200-byte tail", c + 32 + 184,
+          "4b8534cdd6cb2bbbc82ff612a1759d239121daa3f4a9ffabac28fd64553034aa");
+    i = mu_box_seal_open(back, c, 248, rpk, rsk);
+    if (i != 0 || memcmp(back, m, 200) != 0) {
+        printf("FAIL seal: open own\n");
+        failures++;
+    } else {
+        printf("ok   seal: open own\n");
+    }
+    unhex("748177b11832f6e62aad92436db6b6cdf1baf51ce44b5436f5cc574af8284f06"
+          "aafed02faa35e3e02e242a444ef43f684277ee4d5504667af26ac765a7141a35"
+          "04f430b7a950cab81d20f3812c4c8a89", rs);
+    i = mu_box_seal_open(back, rs, 80, rpk, rsk);
+    if (i != 0 || memcmp(back, m, 32) != 0) {
+        printf("FAIL seal: open libsodium box\n");
+        failures++;
+    } else {
+        printf("ok   seal: open libsodium box\n");
+    }
+    rs[50] ^= 1;
+    if (mu_box_seal_open(back, rs, 80, rpk, rsk) != -1) {
+        printf("FAIL seal: tamper detected\n");
+        failures++;
+    } else {
+        printf("ok   seal: tamper detected\n");
+    }
+}
+
 int main(void)
 {
     test_sha();
     test_hmac();
     test_gcm();
     test_x25519();
+    test_nacl();
     if (failures) {
         printf("%d FAILURE(S)\n", failures);
         return 1;

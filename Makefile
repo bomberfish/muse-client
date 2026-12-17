@@ -11,7 +11,8 @@ RANLIB  = ranlib
 ALLCFLAGS = $(STD) $(WARN) $(CFLAGS) -Iinclude
 
 CORE_OBJS = src/core/mu_sha256.o src/core/mu_sha1.o src/core/mu_aesgcm.o \
-            src/core/mu_x25519.o src/core/mu_noise.o src/core/mu_util.o \
+            src/core/mu_x25519.o src/core/mu_nacl.o src/core/mu_noise.o \
+            src/core/mu_util.o \
             src/core/mu_pb.o src/core/mu_proto.o src/core/mu_json.o \
             src/core/mu_ws.o src/core/mu_client.o src/core/mu_chat.o \
             src/core/mu_http.o src/core/mu_auth.o
