@@ -287,7 +287,7 @@ trust store.
 | `backends/posix` | done; used by `muse-cli`, live-tested | mbedTLS 4.x, TLS 1.2/1.3 | `/dev/urandom`, `CLOCK_MONOTONIC` | C99 (mbedTLS headers) |
 | `backends/win32` | done; tested under Wine against local TLS servers and the mock gateway, not yet on real Windows or the live service | Schannel: TLS 1.2, plus 1.3 through `SCH_CREDENTIALS` where the OS has it; chain and host name checked with CryptoAPI | `BCryptGenRandom` (CryptGenRandom fallback), `QueryPerformanceCounter` (GetTickCount64/GetTickCount fallback) | C89; mingw-w64 and MSVC |
 | `backends/bearssl` | planned; BearSSL is not vendored | BearSSL over a caller-provided byte transport, no malloc | from the host | C89 |
-| WASM | idea (roadmap) | see below | `crypto.getRandomValues`, `performance.now` | C89 core via Emscripten |
+| `backends/wasm` | done; tested in headless Chrome against the mocks through a local Wisp proxy, TLS handshake with the real hosts checked, no live login yet | inside [libcurl.js](https://github.com/ading2210/libcurl.js/) (libcurl + mbedTLS in WASM, Mozilla CA bundle, host name checked); TCP via a Wisp proxy | `crypto.getRandomValues`, `performance.now`, `Date.now` | C89 + Emscripten JS library |
 
 **Win32 notes.** Needs Windows 7 or later: Schannel has no TLS 1.2
 before that. Link `ws2_32 secur32 crypt32 advapi32` (with MSVC, `#pragma
@@ -302,22 +302,67 @@ under Wine in a throwaway prefix:
 - a full Noise + chat session against the mock gateway, over `ws://` and
   over `wss://` (socat terminates TLS).
 
-**WASM (roadmap, not implemented).** The idea is to compile the C89 core
-with Emscripten and use [libcurl.js](https://github.com/ading2210/libcurl.js/)
-as the transport. libcurl.js runs libcurl in the browser and tunnels TCP
-through a WebSocket proxy (wisp), with TLS done inside WASM by
-mbedTLS/libcurl. That gives a real end-to-end TLS stream to
-`hatch.metaaivm.com`, so the core could keep using
-`MUSE_TRANSPORT_STREAM` and the HTTPS login and TTS calls in `muse_auth`
-would work the same as on native. Tradeoffs:
-- It needs a wisp proxy. The proxy sees only TLS ciphertext, but it
-  learns the destination and the timing.
-- libcurl.js is asynchronous, while the core's `recv` callback is
-  synchronous. Drive the client with `muse_feed()`/`muse_tick()` from the
-  JS callbacks instead of `muse_poll()`.
-- The alternative needs no proxy: the browser's own `WebSocket` with
-  `MUSE_TRANSPORT_WEBSOCKET` covers the gateway. Login and TTS would then
-  go through `fetch`, which CORS may block outside muse.ai.
+**WASM.** `backends/wasm` runs the unchanged C89 core in the browser
+(Emscripten). A plain browser cannot reach the service directly:
+`hatch-api.meta.ai` sends CORS headers only for `https://muse.ai`, and
+`api.meta.ai/proton/login` (the token exchange) sends none, so `fetch`
+from any other origin is blocked. Only the gateway
+(`hatch.metaaivm.com/v1/noise`, `Access-Control-Allow-Origin: *`) would
+work with the browser's own WebSocket. The backend therefore brings its
+own TLS: sockets are libcurl.js `TLSSocket`s, so TLS runs inside WASM
+and the TCP stream goes through a [Wisp](https://github.com/MercuryWorkshop/wisp-protocol)
+proxy that you run (for example `wisp-js-server`). CORS does not apply,
+and the proxy only sees ciphertext, the destination and the timing.
+`ws://` and `http://` URLs (local mocks) use a raw Wisp stream.
+
+The browser is event driven, so sockets come in two modes (see
+`backends/wasm/muse_wasm.h`). The interface differs from the TLS
+backends above: there is no CA file, because the CA bundle is built into
+libcurl.js.
+- **Pull** sockets are for `muse_auth` and its built-in HTTP/1.1 client.
+  `connect` and `recv` suspend the WASM stack with Asyncify until the
+  browser delivers. Call such entry points with
+  `ccall(..., {async: true})`, one at a time.
+- **Push** sockets are for the gateway. Received bytes go to
+  `muse_feed()`, EOF or failure to `muse_feed_eof()`, and a 100 ms timer
+  calls `muse_tick()`. No call blocks.
+
+Build with `make wasm` (`emcc` on `PATH`). This produces
+`examples/wasm/muse_demo.{mjs,wasm}` (about 175 KB of WASM). The demo is
+`examples/wasm/index.html`; it follows the CLI's main path:
+1. login, including the password and two-factor steps;
+2. VM lookup and gateway;
+3. history, subscribe, send, and the streamed reply.
+
+The user types the credentials into the page, and they go straight into
+WASM memory. Tokens stay there: they are never handed to JavaScript,
+stored or logged, and are wiped by "Forget session" or on page unload.
+To run the demo:
+1. Copy `libcurl.mjs` and `libcurl.wasm` from the npm package
+   `libcurl.js` (LGPL-3.0, not vendored here) into `examples/wasm/vendor/`.
+2. Serve the directory and the proxy on one port:
+   `wisp-js-server -S examples/wasm`.
+3. Open `http://127.0.0.1:5001/`.
+
+`make wasm-check LIBCURL_JS=... WISP_JS=... PLAYWRIGHT_CORE=...` runs
+`tests/wasm/run.sh`. It drives headless Chrome through a local Wisp proxy
+against `mock_auth.py` (password mode) and `mock_gw_server`, and checks:
+- the backend: the platform hooks, pull socket reuse, refused and wrong
+  TLS connections, and a push-mode Noise handshake;
+- the demo page end to end: the prompts, the password masked, the reply
+  received, and no token or credential in the page or the console.
+
+`MUSE_WASM_NET=1` adds read-only checks against the real hosts with
+placeholder credentials: a TLS request to `hatch-api.meta.ai` and a TLS
+WebSocket upgrade to the gateway. Tradeoffs:
+- A Wisp proxy is needed, and it must be trusted not to block or log
+  traffic. Restrict it with `hostname_whitelist` when you expose it.
+- libcurl.js is LGPL-3.0 and wisp-js is AGPL-3.0; neither is in this
+  repository.
+- Asyncify adds about 50% to the code size (test module: 70 KB without,
+  104 KB with). Only one pull-mode call can be in flight at a time.
+- The libcurl.js CA bundle is fixed at its build time, so a private CA
+  (for example a TLS test mock) cannot be added.
 
 ### Portability notes and tradeoffs
 
@@ -413,6 +458,8 @@ would work the same as on native. Tradeoffs:
   fallback and token refresh.
 - `tests/win32/run.sh` (`make win32-check`): the Win32 backend under
   Wine (see [Backends](#backends)).
+- `tests/wasm/run.sh` (`make wasm-check`): the WASM backend and the demo
+  page in headless Chrome (see [Backends](#backends)).
 
 ## License / provenance
 

@@ -119,8 +119,53 @@ win32-check: $(MOCK_GW_SERVER)
 	sh tests/win32/run.sh x86_64
 	sh tests/win32/run.sh i686
 
+# ---- optional browser backend (Emscripten + libcurl.js), C89 -------------
+#   make wasm            (emcc on PATH, e.g. after: source emsdk_env.sh)
+#   make wasm-check      (headless Chrome against local mocks; see
+#                         tests/wasm/run.sh for what it needs)
+# Builds the demo page module examples/wasm/muse_demo.{mjs,wasm}. One emcc
+# run from the sources, so it does not mix with native objects.
+EMCC = emcc
+WASM_CORE = $(CORE_OBJS:.o=.c) backends/wasm/muse_wasm.c
+WASM_LIBS = backends/wasm/library_muse.js
+WASM_HDRS = include/muse/muse.h include/muse/muse_auth.h \
+    include/muse/muse_json.h include/muse/muse_voice.h \
+    include/muse/muse_audio.h
+WASM_FLAGS = $(STD) $(WARN) -Werror -O2 -Iinclude -Ibackends/wasm \
+    --js-library backends/wasm/library_muse.js \
+    -sASYNCIFY -sASYNCIFY_STACK_SIZE=65536 -sSTACK_SIZE=262144 \
+    -sALLOW_MEMORY_GROWTH -sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=web \
+    -sEXPORTED_RUNTIME_METHODS=ccall
+WASM_OUT = examples/wasm/muse_demo.mjs
+WASM_DEMO_EXPORTS = _demo_init,_demo_login,_demo_fetch_vms,_demo_connect,_demo_send,_demo_disconnect,_demo_forget
+WASM_TEST = tests/wasm/test_wasm.mjs
+WASM_TEST_EXPORTS = _t_platform,_t_get,_t_error,_t_gw,_t_gw_result,_t_gw_upgrade_status,_t_gw_error
+
+$(WASM_OUT): $(WASM_CORE) examples/wasm/muse_demo.c examples/wasm/library_demo.js \
+             backends/wasm/muse_wasm.h $(WASM_LIBS) $(WASM_HDRS)
+	$(EMCC) $(WASM_FLAGS) --js-library examples/wasm/library_demo.js \
+	    -sEXPORTED_FUNCTIONS=$(WASM_DEMO_EXPORTS) \
+	    $(WASM_CORE) examples/wasm/muse_demo.c -o $@
+
+$(WASM_TEST): $(WASM_CORE) tests/wasm/test_wasm.c backends/wasm/muse_wasm.h \
+              $(WASM_LIBS) $(WASM_HDRS)
+	$(EMCC) $(WASM_FLAGS) -sEXPORTED_FUNCTIONS=$(WASM_TEST_EXPORTS) \
+	    $(WASM_CORE) tests/wasm/test_wasm.c -o $@
+
+wasm: $(WASM_OUT)
+
+# paths of the npm packages used by the browser tests (not vendored)
+LIBCURL_JS =
+WISP_JS =
+PLAYWRIGHT_CORE =
+wasm-check: $(WASM_OUT) $(WASM_TEST) $(MOCK_GW_SERVER)
+	LIBCURL_JS="$(LIBCURL_JS)" WISP_JS="$(WISP_JS)" \
+	PLAYWRIGHT_CORE="$(PLAYWRIGHT_CORE)" sh tests/wasm/run.sh
+
 clean:
 	rm -f $(CORE_OBJS) $(LIB) $(TESTS) backends/posix/muse_posix.o $(CLI) \
-	    $(MOCK_GW_SERVER) backends/win32/muse_win32.o $(WIN32_TEST)
+	    $(MOCK_GW_SERVER) backends/win32/muse_win32.o $(WIN32_TEST) \
+	    $(WASM_OUT) examples/wasm/muse_demo.wasm $(WASM_TEST) \
+	    tests/wasm/test_wasm.wasm
 
-.PHONY: all check clean cli mock-gw win32 win32-check
+.PHONY: all check clean cli mock-gw win32 win32-check wasm wasm-check

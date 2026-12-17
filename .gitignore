@@ -19,3 +19,9 @@ tests/test_auth
 tests/test_voice
 tests/cli/mock_gw_server
 *.exe
+# emcc output and the user-supplied libcurl.js copy (LGPL, not vendored)
+examples/wasm/muse_demo.mjs
+examples/wasm/muse_demo.wasm
+examples/wasm/vendor/
+tests/wasm/test_wasm.mjs
+tests/wasm/test_wasm.wasm

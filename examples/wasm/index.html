@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>libmuse WASM demo</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; max-width: 46em; margin: 1.5em auto; padding: 0 1em; }
+  fieldset { margin: 0 0 1em; }
+  label { display: block; margin: .3em 0; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; }
+  #log { white-space: pre-wrap; background: #f4f4f4; padding: .6em; min-height: 6em; max-height: 22em; overflow: auto; }
+  #chat div { margin: .3em 0; }
+  .you { color: #034; } .muse { color: #330; } .err { color: #a00; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>libmuse in the browser</h1>
+<p>The C89 libmuse core compiled to WebAssembly. TLS runs inside
+<a href="https://github.com/ading2210/libcurl.js">libcurl.js</a>; a Wisp proxy
+that you run carries the encrypted TCP stream. Whatever you type below goes
+only into the WASM module's memory. Tokens are kept only in that memory, are
+never stored or logged, and are lost when you reload the page.</p>
+
+<fieldset id="setup">
+  <legend>Connection</legend>
+  <label>Wisp proxy URL <input type="text" id="wisp" autocomplete="off"></label>
+  <details><summary>Testing overrides (leave empty for the real service)</summary>
+    <label>Login API base <input type="text" id="api" autocomplete="off" placeholder="https://hatch-api.meta.ai"></label>
+    <label>Token exchange URL <input type="text" id="proton" autocomplete="off" placeholder="https://api.meta.ai/proton/login"></label>
+    <label>Gateway URL <input type="text" id="gw" autocomplete="off" placeholder="derived from your VM"></label>
+  </details>
+  <button id="login">Log in</button>
+</fieldset>
+
+<form id="ask" hidden>
+  <fieldset>
+    <legend id="ask-label"></legend>
+    <input id="ask-input" autocomplete="off">
+    <button type="submit">OK</button> <button type="button" id="ask-cancel">Cancel</button>
+  </fieldset>
+</form>
+
+<form id="pick" hidden>
+  <fieldset>
+    <legend id="pick-label"></legend>
+    <div id="pick-items"></div>
+    <button type="button" id="pick-cancel">Cancel</button>
+  </fieldset>
+</form>
+
+<div id="chatbox" hidden>
+  <div id="chat"></div>
+  <form id="send"><input type="text" id="text" autocomplete="off" placeholder="Message"> <button type="submit">Send</button></form>
+  <button id="logout">Forget session</button>
+</div>
+
+<h2>Log</h2>
+<div id="log"></div>
+
+<script type="module" src="demo.mjs"></script>
+</body>
+</html>
