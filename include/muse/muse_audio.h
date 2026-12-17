@@ -31,6 +31,16 @@ typedef struct muse_wav_info {
  * Returns 0, -1 for malformed data, -2 for an unsupported encoding. */
 int muse_wav_parse(const unsigned char *buf, size_t n, muse_wav_info *out);
 
+#define MUSE_WAV_HEADER_LEN 44
+
+/* Write the 44-byte header of a 16-bit PCM WAV file holding frames frames
+ * of channels interleaved samples at rate Hz. The sample data (little
+ * endian) follows it. Returns MUSE_WAV_HEADER_LEN, or 0 if the sizes do
+ * not fit a RIFF file. */
+size_t muse_wav_header(unsigned char out[MUSE_WAV_HEADER_LEN],
+                       unsigned channels, unsigned long rate,
+                       unsigned long frames);
+
 /* Convert frames of interleaved samples (format as in w, starting at
  * data) to mono signed 16-bit by averaging the channels. out must hold
  * frames samples. */

@@ -78,6 +78,42 @@ int muse_wav_parse(const unsigned char *buf, size_t n, muse_wav_info *out)
     return -1;
 }
 
+static void put32(unsigned char *p, unsigned long v)
+{
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+size_t muse_wav_header(unsigned char out[MUSE_WAV_HEADER_LEN],
+                       unsigned channels, unsigned long rate,
+                       unsigned long frames)
+{
+    unsigned long block = 2UL * channels, data;
+    if (channels < 1 || channels > 16 || rate < 1 || rate > 1000000UL ||
+        frames > (0xffffffffUL - 36UL) / block)
+        return 0;
+    data = frames * block;
+    memcpy(out, "RIFF", 4);
+    put32(out + 4, 36UL + data);
+    memcpy(out + 8, "WAVEfmt ", 8);
+    put32(out + 16, 16);
+    out[20] = 1;               /* PCM */
+    out[21] = 0;
+    out[22] = (unsigned char)channels;
+    out[23] = 0;
+    put32(out + 24, rate);
+    put32(out + 28, rate * block);
+    out[32] = (unsigned char)block;
+    out[33] = 0;
+    out[34] = 16;
+    out[35] = 0;
+    memcpy(out + 36, "data", 4);
+    put32(out + 40, data);
+    return MUSE_WAV_HEADER_LEN;
+}
+
 /* One sample, as signed 16-bit offset by 32768 (0..65535). */
 static unsigned long sample16(const unsigned char *p, const muse_wav_info *w)
 {

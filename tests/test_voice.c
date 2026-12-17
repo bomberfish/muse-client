@@ -615,6 +615,21 @@ static void test_audio(void)
     n = wav(buf, 2, 1, 8000, 16, st, 4, 0); /* ADPCM */
     T("wav unsupported", muse_wav_parse(buf, n, &w) == -2);
 
+    {
+        unsigned char hdr[MUSE_WAV_HEADER_LEN + 4];
+        unsigned char pcm[4] = { 0x34, 0x12, 0xff, 0xff };
+        T("wav header", muse_wav_header(hdr, 1, 24000, 2) == 44);
+        memcpy(hdr + 44, pcm, 4);
+        T("wav header round trip", muse_wav_parse(hdr, 48, &w) == 0 &&
+          w.format == MUSE_WAV_PCM && w.channels == 1 && w.rate == 24000 &&
+          w.bits == 16 && w.frames == 2 && w.data_off == 44 &&
+          hdr[4] == 40 && hdr[24] == 0xc0 && hdr[25] == 0x5d && hdr[28] == 0x80 && hdr[29] == 0xbb);
+        muse_pcm_to_mono16(hdr + 44, 2, &w, out);
+        T("wav header samples", out[0] == 0x1234 && out[1] == -1);
+        T("wav header too big", muse_wav_header(hdr, 2, 8000, 0x40000000UL)
+          == 0 && muse_wav_header(hdr, 0, 8000, 1) == 0);
+    }
+
     /* resampler: identity */
     for (i = 0; i < 1000; i++)
         in[i] = (short)(i * 30 - 15000);
