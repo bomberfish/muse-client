@@ -16,10 +16,13 @@ typedef struct {
     char headers[1024]; /* "k: v\n" lines */
     mu_buf body;
     int ended, reset, reset_code;
+    int n_chunks;          /* BodyChunk frames after the head */
+    size_t last_chunk_len; /* data bytes in the latest BodyChunk */
 } mock_req;
 
 struct mock_gw;
-/* event: 0 request head, 1 request body ended, 2 reset by client */
+/* event: 0 request head, 1 request body ended, 2 reset by client,
+ * 3 body chunk received (before 1 for the last one) */
 typedef void (*mock_handler)(struct mock_gw *m, mock_req *r, int event);
 
 typedef struct mock_gw {
@@ -71,6 +74,8 @@ void mock_transport(mock_gw *m, muse_transport *t);
 /* Server -> client frames. */
 void mock_response(mock_gw *m, long stream, int status, const char *body,
                    size_t n, int end);
+void mock_response_ct(mock_gw *m, long stream, int status, const char *ct,
+                      const char *body, size_t n, int end);
 void mock_body(mock_gw *m, long stream, const char *data, size_t n, int end);
 void mock_reset(mock_gw *m, long stream, unsigned long code);
 void mock_close(mock_gw *m, int code);

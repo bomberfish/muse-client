@@ -16,3 +16,4 @@ tests/test_client
 docs/STATUS.md
 STATUS.md
 tests/test_auth
+tests/test_voice

@@ -297,6 +297,20 @@ static mu_stream *find_stream(muse_client *c, long id)
     return NULL;
 }
 
+mu_stream *mu_find_stream(muse_client *c, long id)
+{
+    return find_stream(c, id);
+}
+
+void mu_stream_deadline(muse_client *c, mu_stream *s, long ms)
+{
+    if (!have_clock(c) || ms <= 0)
+        return;
+    s->has_deadline = 1;
+    s->timeout_ms = ms;
+    s->t0 = now_ms(c);
+}
+
 /* Finish a stream: deliver the buffered error body, then on_done. */
 static void finish(muse_client *c, mu_stream *s, int err)
 {
@@ -1123,6 +1137,13 @@ static void dispatch(muse_client *c, const mu_sf *sf)
         break;
     case MU_SF_RESET:
         s->remote_done = 1;
+        s->reset_code = sf->reset_code;
+        if (sf->reason && sf->reason_n) {
+            size_t k = sf->reason_n < sizeof s->reset_reason
+                           ? sf->reason_n : sizeof s->reset_reason - 1;
+            memcpy(s->reset_reason, sf->reason, k);
+            s->reset_reason[k] = '\0';
+        }
         mu_log_num(c, MUSE_LOG_INFO, "stream reset by server, code",
                    (long)sf->reset_code);
         s->err_body = s->err_body && s->body.len > 0;

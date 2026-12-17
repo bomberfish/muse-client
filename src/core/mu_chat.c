@@ -517,6 +517,12 @@ long muse_chat_send(muse_client *c, const char *text,
         mu_buf_puts(&b, ",\"timezone\":");
         mu_buf_put_json_str(&b, opts->timezone);
     }
+    if (opts && opts->dictation_used)
+        mu_buf_puts(&b, ",\"metadata\":{\"thread_is_dictation_used\":true}");
+    if (opts && opts->output_modality && opts->output_modality[0]) {
+        mu_buf_puts(&b, ",\"output_modality\":");
+        mu_buf_put_json_str(&b, opts->output_modality);
+    }
     mu_buf_putc(&b, '}');
     if (b.err) {
         mu_buf_wipe_free(&b);

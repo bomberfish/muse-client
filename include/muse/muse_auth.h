@@ -84,6 +84,8 @@ typedef struct muse_auth_config {
 
     const char *api_base;   /* NULL: "https://hatch-api.meta.ai" */
     const char *proton_url; /* NULL: "https://api.meta.ai/proton/login" */
+    const char *tts_url;    /* NULL: "https://api.meta.ai/proton/hatch/voice/
+                               tts/stream" (muse_auth_tts) */
     const char *user_agent; /* NULL: "muse-client/<version>" */
     /* Stable per-installation UUID chosen and persisted by the embedder
      * (stands in for the app's device id). Required for login. */
@@ -242,6 +244,23 @@ const muse_vm *muse_vm_list_default(const muse_vm_list *l);
  * host not allowed) or MUSE_ETOOBIG (buffer too small). */
 int muse_vm_gateway(const muse_vm *vm, char *url, size_t url_cap,
                     char *vm_id, size_t vm_id_cap);
+
+/* ---- speech synthesis over HTTPS -------------------------------------------------- */
+
+/* MP3 bytes, in order. */
+typedef void (*muse_tts_audio_fn)(void *user, const unsigned char *mp3,
+                                  size_t n);
+
+/* Text to speech without the VM: POST tts_url with the ABRA access token,
+ * {"voice_id","text","audio_format":"mp3"}, answered by Server-Sent Events
+ * {"type":"tts.delta","audio":<base64>} ... {"type":"tts.done"}. This is
+ * the fallback the app uses when the VM's voice.speak is unavailable.
+ * voice_id NULL means the default voice (MUSE_VOICE_DEFAULT). The response
+ * is buffered (up to 16 MiB of event text) and fn is called after it is
+ * complete. Returns MUSE_OK, MUSE_EAUTH (+ MUSE_AUTHERR_REJECTED: refresh
+ * the token), MUSE_EREMOTE, MUSE_EPROTO (no audio) or a transport error. */
+int muse_auth_tts(muse_auth *a, const char *access_token, const char *voice_id,
+                  const char *text, muse_tts_audio_fn fn, void *user);
 
 /* ---- built-in HTTP/1.1 client ------------------------------------------------------ */
 

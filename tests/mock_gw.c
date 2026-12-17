@@ -175,6 +175,12 @@ static void put_sub(mu_buf *f, unsigned field, const mu_buf *sub)
 void mock_response(mock_gw *m, long stream, int status, const char *body,
                    size_t n, int end)
 {
+    mock_response_ct(m, stream, status, "application/json", body, n, end);
+}
+
+void mock_response_ct(mock_gw *m, long stream, int status, const char *ct,
+                      const char *body, size_t n, int end)
+{
     mu_buf f, a, h;
     mu_buf_init(&f, NULL);
     mu_buf_init(&a, NULL);
@@ -182,7 +188,7 @@ void mock_response(mock_gw *m, long stream, int status, const char *body,
     frame_head(&f, stream);
     mu_pb_put_uint_field(&a, 1, (unsigned long)status);
     mu_pb_put_str_field(&h, 1, "content-type");
-    mu_pb_put_str_field(&h, 2, "application/json");
+    mu_pb_put_str_field(&h, 2, ct);
     put_sub(&a, 2, &h);
     if (n)
         mu_pb_put_bytes_field(&a, 3, body, n);
@@ -311,10 +317,16 @@ static void on_service(mock_gw *m, const mu_u8 *p, size_t n)
         rq = by_stream(m, stream);
         if (!rq || rq->ended) { m->bad++; return; }
         mu_pb_reader_init(&q, kd, kn);
+        rq->n_chunks++;
+        rq->last_chunk_len = 0;
         while (mu_pb_next(&q, &g) == 1) {
-            if (g.field == 1) mu_buf_put(&rq->body, g.data, g.len);
+            if (g.field == 1) {
+                mu_buf_put(&rq->body, g.data, g.len);
+                rq->last_chunk_len = g.len;
+            }
             if (g.field == 2) rq->ended = (int)g.v.lo;
         }
+        if (m->handler) m->handler(m, rq, 3);
         if (rq->ended && m->handler) m->handler(m, rq, 1);
     } else if (kind == 5) {
         rq = by_stream(m, stream);

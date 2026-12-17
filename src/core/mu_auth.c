@@ -3,12 +3,14 @@
 #include <string.h>
 #include "muse/muse_auth.h"
 #include "muse/muse_json.h"
+#include "muse/muse_voice.h"
 #include "mu_crypto.h"
 #include "mu_http.h"
 #include "mu_int.h"
 
 #define DEFAULT_API    "https://hatch-api.meta.ai"
 #define DEFAULT_PROTON "https://api.meta.ai/proton/login"
+#define DEFAULT_TTS    "https://api.meta.ai/proton/hatch/voice/tts/stream"
 #define DEFAULT_UA     "muse-client/" MUSE_VERSION_STRING
 #define API_VERSION    "1.0.0"
 #define DEFAULT_MAX    (1024UL * 1024UL)
@@ -16,6 +18,8 @@
 #define TMO_START  15000L
 #define TMO_AUTH   30000L
 #define TMO_PROTON 60000L
+#define TMO_TTS    60000L
+#define TTS_MAX    (16UL * 1024UL * 1024UL) /* SSE text (base64 MP3) */
 
 #define CODE_ATTEMPTS 3
 #define MAX_STEPS     8
@@ -28,7 +32,7 @@
 struct muse_auth {
     muse_auth_config cfg;
     mu_alloc al;
-    char *api, *proton, *ua, *device;
+    char *api, *proton, *tts, *ua, *device;
 
     int err, status;
     char ptype[96], pdetail[512], checkpoint[2048];
@@ -222,11 +226,32 @@ static void log_call(muse_auth *a, const char *method, const char *url, int st)
     alog(a, MUSE_LOG_INFO, "auth:", path, st);
 }
 
+/* Per-call overrides for do_http_ex(). */
+typedef struct {
+    const char *accept;  /* NULL: application/json */
+    const char *xkey, *xval; /* one extra header, optional */
+    size_t max_body;     /* 0: configured limit */
+} http_ex;
+
+static int do_http_ex(muse_auth *a, const char *method, const char *url,
+                      const char *bearer, int api_headers, int cookies,
+                      const mu_buf *body, long timeout,
+                      muse_http_response *rs, const http_ex *ex);
+
 static int do_http(muse_auth *a, const char *method, const char *url,
                    const char *bearer, int api_headers, int cookies,
                    const mu_buf *body, long timeout, muse_http_response *rs)
 {
-    muse_header h[8];
+    return do_http_ex(a, method, url, bearer, api_headers, cookies, body,
+                      timeout, rs, NULL);
+}
+
+static int do_http_ex(muse_auth *a, const char *method, const char *url,
+                      const char *bearer, int api_headers, int cookies,
+                      const mu_buf *body, long timeout,
+                      muse_http_response *rs, const http_ex *ex)
+{
+    muse_header h[9];
     muse_http_request rq;
     mu_buf auth, cookie;
     size_t n = 0;
@@ -239,7 +264,11 @@ static int do_http(muse_auth *a, const char *method, const char *url,
         h[n++].value = "application/json";
     }
     h[n].key = "Accept";
-    h[n++].value = "application/json";
+    h[n++].value = ex && ex->accept ? ex->accept : "application/json";
+    if (ex && ex->xkey) {
+        h[n].key = ex->xkey;
+        h[n++].value = ex->xval;
+    }
     if (api_headers) {
         h[n].key = "X-API-Version";
         h[n++].value = API_VERSION;
@@ -277,7 +306,8 @@ static int do_http(muse_auth *a, const char *method, const char *url,
     rq.timeout_ms = timeout;
 
     mu_http_response_free(rs);
-    mu_http_response_init(rs, &a->al, a->cfg.max_body);
+    mu_http_response_init(rs, &a->al, ex && ex->max_body ? ex->max_body
+                                                         : a->cfg.max_body);
     if (a->cfg.http)
         rc = a->cfg.http(a->cfg.http_user, &rq, rs) == 0 ? MUSE_OK : MUSE_EIO;
     else
@@ -464,11 +494,14 @@ int muse_auth_new(const muse_auth_config *cfg, muse_auth **out)
     a->api = mu_strdup(&al, cfg->api_base ? cfg->api_base : DEFAULT_API);
     a->proton = mu_strdup(&al, cfg->proton_url ? cfg->proton_url
                                                : DEFAULT_PROTON);
+    a->tts = mu_strdup(&al, cfg->tts_url ? cfg->tts_url : DEFAULT_TTS);
     a->ua = mu_strdup(&al, cfg->user_agent ? cfg->user_agent : DEFAULT_UA);
     a->device = cfg->device_id ? mu_strdup(&al, cfg->device_id) : NULL;
     a->cfg.api_base = a->cfg.proton_url = a->cfg.user_agent = NULL;
+    a->cfg.tts_url = NULL;
     a->cfg.device_id = NULL;
-    if (!a->api || !a->proton || !a->ua || (cfg->device_id && !a->device)) {
+    if (!a->api || !a->proton || !a->tts || !a->ua ||
+        (cfg->device_id && !a->device)) {
         muse_auth_free(a);
         return MUSE_ENOMEM;
     }
@@ -497,6 +530,7 @@ void muse_auth_free(muse_auth *a)
     end_attempt(a);
     sfree(a, &a->api);
     sfree(a, &a->proton);
+    sfree(a, &a->tts);
     sfree(a, &a->ua);
     sfree(a, &a->device);
     al = a->al;
@@ -1706,4 +1740,147 @@ int muse_vm_gateway(const muse_vm *vm, char *url, size_t url_cap, char *vm_id,
         return MUSE_ETOOBIG;
     memcpy(vm_id, idv, strlen(idv) + 1);
     return MUSE_OK;
+}
+
+/* ---- speech synthesis over HTTPS ---------------------------------------------- */
+
+/* Handle one SSE event (lines up to a blank line). Returns 1 at the end
+ * of the stream, 0 to continue, negative on error. */
+static int tts_event(muse_auth *a, const char *ev, size_t n,
+                     muse_tts_audio_fn fn, void *user, mu_u8 **dec,
+                     size_t *dec_cap, size_t *total)
+{
+    const char *line = ev, *end = ev + n, *data = NULL;
+    size_t dn = 0;
+    muse_json_val root, v;
+    long k;
+
+    /* reference qEr(): first line starting with "data:" */
+    while (line < end) {
+        const char *nl = line;
+        size_t ln;
+        while (nl < end && *nl != '\n')
+            nl++;
+        ln = (size_t)(nl - line);
+        if (ln && line[ln - 1] == '\r')
+            ln--;
+        if (ln >= 5 && memcmp(line, "data:", 5) == 0) {
+            data = line + 5;
+            dn = ln - 5;
+            while (dn && (*data == ' ' || *data == '\t')) {
+                data++;
+                dn--;
+            }
+            break;
+        }
+        line = nl + 1;
+    }
+    if (!data)
+        return 0;
+    if (dn == 6 && memcmp(data, "[DONE]", 6) == 0)
+        return 1;
+    if (muse_json_parse(data, dn, &root) != 0 ||
+        muse_json_get_in(&root, "type", &v) != 0 ||
+        v.type != MUSE_JSON_STRING)
+        return 0; /* the reference logs and skips unparseable frames */
+    if (v.n == 10 && memcmp(v.p, "\"tts.done\"", 10) == 0)
+        return 1;
+    if (!(v.n == 11 && memcmp(v.p, "\"tts.delta\"", 11) == 0) ||
+        muse_json_get_in(&root, "audio", &v) != 0 ||
+        v.type != MUSE_JSON_STRING || v.n <= 2)
+        return 0;
+    /* base64 has no escapes; decode the raw span between the quotes */
+    if (v.n / 4 * 3 + 3 > *dec_cap) {
+        size_t cap = v.n / 4 * 3 + 3;
+        mu_u8 *p = (mu_u8 *)mu_malloc(&a->al, cap);
+        if (!p)
+            return MUSE_ENOMEM;
+        if (*dec)
+            mu_free(&a->al, *dec);
+        *dec = p;
+        *dec_cap = cap;
+    }
+    k = mu_base64_decode(v.p + 1, v.n - 2, *dec, *dec_cap);
+    if (k < 0)
+        return MUSE_EPROTO;
+    *total += (size_t)k;
+    if (k > 0 && fn)
+        fn(user, *dec, (size_t)k);
+    return 0;
+}
+
+int muse_auth_tts(muse_auth *a, const char *access_token, const char *voice_id,
+                  const char *text, muse_tts_audio_fn fn, void *user)
+{
+    muse_http_response rs;
+    http_ex ex;
+    mu_buf b, rid;
+    mu_u8 r[16], *dec = NULL;
+    size_t dec_cap = 0, total = 0, i, start = 0;
+    const char *p;
+    int rc, ended = 0;
+
+    if (!a || !access_token || !access_token[0] || !text || !text[0] ||
+        (voice_id && !voice_id[0]))
+        return MUSE_EARG;
+    clear_err(a);
+    if (a->cfg.platform.random(a->cfg.platform.user, r, sizeof r) != 0)
+        return MUSE_ERANDOM;
+    mu_http_response_init(&rs, &a->al, a->cfg.max_body);
+    mu_buf_init(&rid, &a->al);
+    mu_buf_put_uuid(&rid, r);
+    mu_buf_putc(&rid, 0);
+    body_start(&b, a);
+    jstr(&b, "voice_id", voice_id ? voice_id : MUSE_VOICE_DEFAULT);
+    jstr(&b, "text", text);
+    jstr(&b, "audio_format", "mp3");
+    mu_buf_putc(&b, '}');
+    memset(&ex, 0, sizeof ex);
+    ex.accept = "text/event-stream";
+    ex.xkey = "x-request-id";
+    ex.xval = (const char *)rid.p;
+    ex.max_body = TTS_MAX;
+    rc = b.err || rid.err ? MUSE_ENOMEM
+                          : do_http_ex(a, "POST", a->tts, access_token, 0, 0,
+                                       &b, TMO_TTS, &rs, &ex);
+    mu_buf_wipe_free(&b);
+    mu_buf_free(&rid);
+    if (rc == MUSE_OK && (rs.status < 200 || rs.status >= 300))
+        rc = problem(a, &rs, 1);
+    if (rc != MUSE_OK)
+        goto out;
+    /* events are separated by a blank line (\n\n or \r\n\r\n) */
+    p = (const char *)rs.body.p;
+    for (i = 0; i <= rs.body.len && !ended; i++) {
+        int sep = 0;
+        if (i == rs.body.len)
+            sep = 1;
+        else if (p[i] == '\n' && i + 1 < rs.body.len && p[i + 1] == '\n')
+            sep = 2;
+        else if (p[i] == '\n' && i + 2 < rs.body.len && p[i + 1] == '\r' &&
+                 p[i + 2] == '\n')
+            sep = 3;
+        if (!sep)
+            continue;
+        if (i > start) {
+            int er = tts_event(a, p + start, i - start, fn, user, &dec,
+                               &dec_cap, &total);
+            if (er < 0) {
+                rc = er;
+                goto out;
+            }
+            ended = er;
+        }
+        start = i + (size_t)sep;
+        i = start - 1;
+    }
+    if (total == 0) {
+        alog(a, MUSE_LOG_WARN, "tts: stream produced no audio", NULL, -1);
+        rc = MUSE_EPROTO;
+    }
+out:
+    if (dec)
+        mu_free(&a->al, dec);
+    mu_http_response_free(&rs);
+    return rc;
 }

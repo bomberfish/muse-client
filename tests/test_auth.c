@@ -41,6 +41,7 @@ typedef struct mock {
     char last_body[16][1024];
     char last_auth[16][128];
     char last_cookie[16][128];
+    char last_accept[16][64];
 } mock;
 
 static const char *path_of(const char *url)
@@ -74,11 +75,14 @@ static int mock_http(void *user, const muse_http_request *rq,
         memcpy(m->last_body[k], rq->body ? rq->body : "", rq->body ? n : 0);
         m->last_body[k][rq->body ? n : 0] = '\0';
         m->last_auth[k][0] = m->last_cookie[k][0] = '\0';
+        m->last_accept[k][0] = '\0';
         for (i = 0; i < rq->n_headers; i++) {
             if (strcmp(rq->headers[i].key, "Authorization") == 0)
                 strncat(m->last_auth[k], rq->headers[i].value, 127);
             if (strcmp(rq->headers[i].key, "Cookie") == 0)
                 strncat(m->last_cookie[k], rq->headers[i].value, 127);
+            if (strcmp(rq->headers[i].key, "Accept") == 0)
+                strncat(m->last_accept[k], rq->headers[i].value, 63);
         }
     }
     muse_http_response_set_status(rs, s->status);
@@ -827,6 +831,78 @@ static void test_refresh(void)
     muse_auth_free(a);
 }
 
+typedef struct {
+    unsigned char b[64];
+    size_t n;
+    int calls;
+} tts_sink;
+
+static void tts_audio(void *user, const unsigned char *p, size_t n)
+{
+    tts_sink *t = (tts_sink *)user;
+    t->calls++;
+    if (t->n + n <= sizeof t->b) {
+        memcpy(t->b + t->n, p, n);
+        t->n += n;
+    }
+}
+
+static void test_tts(void)
+{
+    /* "ID3" + "abc" in two deltas, CRLF framing, junk and comments
+     * between, and a trailing delta after tts.done that must be ignored */
+    static const step S[] = {
+        { "POST", "/proton/hatch/voice/tts/stream", 200,
+          ": comment\n\n"
+          "event: message\ndata: {\"type\":\"tts.delta\",\"audio\":\"SUQz\"}\n\n"
+          "data: not json\n\n"
+          "data: {\"type\":\"tts.delta\",\"audio\":\"YWJj\"}\r\n\r\n"
+          "data: {\"type\":\"tts.done\"}\n\n"
+          "data: {\"type\":\"tts.delta\",\"audio\":\"eHh4\"}\n\n" },
+        { "POST", "/proton/hatch/voice/tts/stream", 200,
+          "data: {\"type\":\"tts.delta\",\"audio\":\"eHk=\"}\n\ndata: [DONE]" },
+        { "POST", "/proton/hatch/voice/tts/stream", 200,
+          "data: {\"type\":\"tts.done\"}\n\n" },
+        { "POST", "/proton/hatch/voice/tts/stream", 401,
+          "{\"type\":\"session_invalid\"}" },
+        { "POST", "/proton/hatch/voice/tts/stream", 200,
+          "data: {\"type\":\"tts.delta\",\"audio\":\"!!!!\"}\n\n" }
+    };
+    mock m;
+    tts_sink t;
+    muse_auth *a = mk(&m, S, N(S));
+    int rc;
+
+    logbuf[0] = '\0';
+    memset(&t, 0, sizeof t);
+    rc = muse_auth_tts(a, S_ABRA, NULL, "Hi \"x\"", tts_audio, &t);
+    T("tts: decoded audio", rc == MUSE_OK && t.n == 6 &&
+          memcmp(t.b, "ID3abc", 6) == 0 && t.calls == 2);
+    T("tts: request", strcmp(m.last_auth[0], "Bearer " S_ABRA) == 0 &&
+          strcmp(m.last_accept[0], "text/event-stream") == 0 &&
+          strcmp(m.last_body[0], "{\"voice_id\":\"avocado_v2:MAI_01\","
+                 "\"text\":\"Hi \\\"x\\\"\",\"audio_format\":\"mp3\"}") == 0);
+    memset(&t, 0, sizeof t);
+    rc = muse_auth_tts(a, S_ABRA, "v:9", "y", tts_audio, &t);
+    T("tts: [DONE] terminator, last event unterminated",
+          rc == MUSE_OK && t.n == 2 && memcmp(t.b, "xy", 2) == 0 &&
+          strstr(m.last_body[1], "\"v:9\"") != NULL);
+    rc = muse_auth_tts(a, S_ABRA, NULL, "y", tts_audio, &t);
+    T("tts: no audio", rc == MUSE_EPROTO);
+    rc = muse_auth_tts(a, S_ABRA, NULL, "y", tts_audio, &t);
+    T("tts: rejected token", rc == MUSE_EAUTH &&
+          muse_auth_error(a) == MUSE_AUTHERR_REJECTED &&
+          muse_auth_http_status(a) == 401);
+    rc = muse_auth_tts(a, S_ABRA, NULL, "y", tts_audio, &t);
+    T("tts: bad base64", rc == MUSE_EPROTO);
+    T("tts: args", muse_auth_tts(a, NULL, NULL, "y", NULL, NULL) == MUSE_EARG &&
+          muse_auth_tts(a, S_ABRA, NULL, "", NULL, NULL) == MUSE_EARG &&
+          muse_auth_tts(a, S_ABRA, "", "y", NULL, NULL) == MUSE_EARG);
+    T("tts: all requests consumed", m.pos == N(S) && !m.mismatch);
+    T("tts: log has no secrets", log_clean());
+    muse_auth_free(a);
+}
+
 static void test_fetch_vms(void)
 {
     static const step S[] = {
@@ -1196,6 +1272,7 @@ int main(void)
     test_login_password_retry_2fa();
     test_login_password_failures();
     test_refresh();
+    test_tts();
     test_fetch_vms();
     test_gateway();
     test_http_stream();

@@ -1,4 +1,5 @@
-/* mu_client.h - client internals shared by mu_client.c and mu_chat.c. */
+/* mu_client.h - client internals shared by mu_client.c, mu_chat.c and
+ * mu_voice.c. */
 #ifndef MU_CLIENT_H
 #define MU_CLIENT_H
 
@@ -34,6 +35,8 @@ typedef struct mu_stream {
     void *aux; /* internal helper context, freed with the stream */
     mu_buf body, line;
     size_t scan; /* NDJSON: bytes of line already searched for '\n' */
+    unsigned long reset_code;  /* from a server Reset */
+    char reset_reason[128];    /* from a server Reset, NUL-terminated */
 } mu_stream;
 
 struct muse_client {
@@ -100,6 +103,10 @@ long mu_start(muse_client *c, const char *verb, const char *path,
               const muse_stream_handlers *h, void *user, mu_stream **out);
 /* Reset the stream towards the server (if connected) and finish it. */
 void mu_stream_abort(muse_client *c, mu_stream *s, int err);
+/* Open stream by id, or NULL. */
+mu_stream *mu_find_stream(muse_client *c, long id);
+/* (Re)arm the inactivity deadline of s: ms from now (needs a clock). */
+void mu_stream_deadline(muse_client *c, mu_stream *s, long ms);
 
 
 

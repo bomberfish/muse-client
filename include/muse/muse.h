@@ -351,10 +351,16 @@ typedef struct muse_chat_send_opts {
     const char *node_id;    /* client device id; NULL: random per client */
     const char *session_id; /* thread, or NULL for main chat */
     const char *timezone;   /* IANA name, optional */
+    /* Voice (see muse_voice.h). dictation_used = 1 marks the text as
+     * dictated (metadata.thread_is_dictation_used); output_modality
+     * "voice" asks for a reply meant to be spoken. NULL: not sent. */
+    int dictation_used;
+    const char *output_modality;
 } muse_chat_send_opts;
 
 /* Send a user message (POST /chat/stream). The reply streams on the chat
- * subscription. opts and ack may be NULL.
+ * subscription. opts and ack may be NULL; zero the opts struct before
+ * filling it in.
  * Returns the stream id or a negative error. */
 long muse_chat_send(muse_client *c, const char *text,
                     const muse_chat_send_opts *opts,
