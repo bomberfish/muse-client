@@ -37,6 +37,8 @@ try {
   page.on('console', (m) => seen.push(m.text()));
   page.on('pageerror', (e) => seen.push('pageerror: ' + e));
   const api = 'http://127.0.0.1:' + authPort;
+  // debug=1 selects the most verbose log level, so the no-secrets check
+  // below covers everything the demo can log
   const dq = new URLSearchParams({ wisp, api, proton: api + '/proton/login',
                                    gw: 'ws://127.0.0.1:' + gw2Port + '/v1/noise',
                                    debug: '1' });
