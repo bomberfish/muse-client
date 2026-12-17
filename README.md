@@ -524,6 +524,9 @@ its own licence and notices:
 |---|---|---|---|
 | BearSSL 0.6 (Thomas Pornin) | `third_party/bearssl/` (vendored, unmodified; used only by `backends/bearssl` and its tests) | MIT | `third_party/bearssl/LICENSE.txt`; source, hash and git tag in `third_party/bearssl/README.muse` |
 
+BearSSL is Copyright (c) 2016 Thomas Pornin. The root `LICENCE` covers
+only muse-client's own code, not `third_party/`.
+
 The core library (`src/`, `include/`) uses no third-party code. Its
 crypto (SHA-256/SHA-1, HMAC/HKDF, AES-GCM, X25519, BLAKE2b, Poly1305,
 sealed boxes) is written in-tree. The test vectors in `tests/` are data

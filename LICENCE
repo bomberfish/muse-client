@@ -19,7 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Third-party code in this repository keeps its own licence:
-  third_party/bearssl/  BearSSL 0.6, Copyright (c) 2016 Thomas Pornin,
-                        MIT licence, see third_party/bearssl/LICENSE.txt
