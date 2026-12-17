@@ -225,6 +225,12 @@ int muse_poll(muse_client *c, long timeout_ms);
 /* Push-mode alternative to muse_poll(): hand over received bytes
  * (STREAM) or one message (WEBSOCKET). */
 int muse_feed(muse_client *c, const unsigned char *data, size_t n);
+/* Push mode: the transport reached EOF or failed on its own. The client
+ * fails with MUSE_EIO, as muse_poll() does when recv() reports it; open
+ * streams get on_done(MUSE_ECLOSED). Returns the error that closed the
+ * connection (MUSE_ECLOSED after a clean close). Not callable from
+ * callbacks. */
+int muse_feed_eof(muse_client *c);
 /* Run timers only (heartbeat, timeouts). muse_poll() calls this. */
 int muse_tick(muse_client *c);
 

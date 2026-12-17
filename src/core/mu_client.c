@@ -1347,6 +1347,21 @@ int muse_feed(muse_client *c, const unsigned char *data, size_t n)
     return MUSE_OK;
 }
 
+int muse_feed_eof(muse_client *c)
+{
+    if (!c)
+        return MUSE_EARG;
+    if (c->in_cb || c->depth)
+        return MUSE_ESTATE;
+    if (c->transport_open) {
+        c->depth++;
+        mu_conn_fail(c, MUSE_EIO, 0);
+        c->depth--;
+        mu_reap(c);
+    }
+    return c->last_err != MUSE_OK ? c->last_err : MUSE_ECLOSED;
+}
+
 /* ---- requests --------------------------------------------------------------- */
 
 static int hdr_is(const char *k, const char *name)

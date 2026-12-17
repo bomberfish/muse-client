@@ -511,6 +511,20 @@ static void test_failures(void)
     T("works after reconnect", a.err == MUSE_OK && a.calls == 1);
     muse_client_free(c);
     mock_free(&m);
+
+    /* push mode: the transport reports EOF on its own */
+    c = ready_client(&m, &cfg);
+    memset(&a, 0, sizeof a);
+    muse_call_json(c, "POST", "/x/none", NULL, s_body, &a);
+    rc = muse_feed_eof(c);
+    T("feed_eof fails EIO", rc == MUSE_EIO && muse_last_error(c) == MUSE_EIO &&
+      muse_state(c) == MUSE_STATE_CLOSED && m.closed);
+    T("feed_eof closes streams", a.calls == 1 && a.err == MUSE_ECLOSED);
+    T("feed_eof again", muse_feed_eof(c) == MUSE_EIO);
+    T("feed after eof", muse_feed(c, (const unsigned char *)"x", 1) ==
+      MUSE_ESTATE);
+    muse_client_free(c);
+    mock_free(&m);
 }
 
 int main(void)
