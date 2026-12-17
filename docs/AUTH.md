@@ -32,11 +32,14 @@ The steps:
 | 2 | `POST /hatch/auth/start` | `{access_token, id_for_aymh, password_encryption, tos}`. The access_token is the bearer token for the rest of the flow. |
 | 3 | `POST /hatch/auth/send_otp {contact_point, auth_state?, signs_up_on_web, supported_landing_presentations, supports_ntp_upsell_account_choice, supports_xapp_two_factor_ntp_upsell}` | `{auth_state, flow (login\|register), code_sent, password_login_available, has_muse_account, …}` |
 | 4 | `POST /hatch/auth/confirm_otp {auth_state, otp_code, supports_*, supported_*_presentations}` | A LoginResponse: either tokens, or a route to another step (§2). |
+| 4' | `POST /hatch/auth/confirm_password {auth_state, password, supports_account_selection, supports_muse_link_transparency, supports_reactivation}`, used instead of 4 when the account needs a password (§1.1) | A LoginResponse, the same as confirm_otp. |
 | 5 | `POST https://api.meta.ai/proton/login {frl_access_token}` with `Bearer <FRL>`, 60 s timeout | `{access_token (ABRA), abra_user_id\|user_id, refresh_token?}`. Only needed when confirm_otp returned no `abra_access_token`. |
 | 6 | `GET /hatch/fetch_vms?notary_token=true` with `Bearer <ABRA>` | `vm_list[]{vm_id, vm_name, vm_url, vm_ws_url, default, vm_auth_token, vm_notary_tokens{path: token}, hatchling_vm_type}` |
 
 Steps 2–4 and the follow-up steps also carry an envelope: `waterfall_id`
 and `device_id`, plus `caa_reg_entry_point` on send_otp and confirm_otp.
+confirm_password carries only `waterfall_id` and `device_id` (the app's
+endpoint table gives it envelope bits 3).
 
 - **Refresh:** `POST /hatch/refresh_access_token {refresh_token}` (no
   bearer, no cookie) returns `{access_token, refresh_token?}`. A 401 or
@@ -51,6 +54,74 @@ and `device_id`, plus `caa_reg_entry_point` on send_otp and confirm_otp.
     from the path, then `/v1/noise` is appended.
   - The gateway token is `vm_auth_token`. The notary token is the
     `/v1/noise` entry of `vm_notary_tokens`.
+
+### 1.1 Password login [K]
+
+The decision to use a password belongs to the server, not the client.
+
+**When the fallback happens.** For a password-only account, send_otp
+answers HTTP 400 with the problem type `contactPointRequiresPasswordLogin`
+("Enter your password to continue."). The problem body carries an
+`auth_state` to continue with (the app's
+`AuthError.passwordLoginContinuation`). The app then shows a password
+field. The library does the same:
+
+- It adopts that `auth_state`, sends `MUSE_PROMPT_PASSWORD` and posts
+  confirm_password.
+- An older shape is handled too: a 200 response with `code_sent: false`,
+  `password_login_available: true` and an `auth_state` takes the same
+  route.
+- If there is no `auth_state` to continue with, the error stays
+  `MUSE_AUTHERR_PASSWORD_ONLY`.
+
+**The encrypted password** (`PasswordEncryptor.envelope`, version 5) is
+built from the `password_encryption {key_id, public_key}` object in the
+start response:
+
+- `public_key` is trimmed, then read as hex if it is 64 characters long
+  and as base64 otherwise. It must decode to 32 bytes (an X25519 key).
+- `key_id` is 0–255.
+- A missing or unusable key fails with `MUSE_AUTHERR_ENCRYPTION`
+  (the app's `encryptionUnavailable`).
+
+The value is built like this:
+
+```
+password = "#PWD_BROWSER:5:" ts ":" base64(payload)
+ts       = Unix time in seconds, decimal
+payload  = 0x01 || key_id || len16le(sealed) || sealed || tag(16) || ct
+sealed   = crypto_box_seal(K, public_key)        80 bytes (libsodium)
+ct, tag  = AES-256-GCM(key K, nonce 12 zero bytes, aad ts, password UTF-8)
+K        = 32 random bytes, fresh per attempt
+```
+
+The zero GCM nonce is safe because K is never reused. The sealed box
+(X25519 + XSalsa20-Poly1305, nonce = BLAKE2b-192(epk || pk)) is
+implemented in-tree in `src/core/mu_nacl.c` and checked against libsodium
+vectors. Because the envelope needs a wall-clock timestamp, the embedder
+supplies `muse_auth_config.unix_time`. Without it, password login returns
+`MUSE_EUNSUPPORTED`.
+
+**Responses.** A success is an ordinary LoginResponse, so 2FA, account
+selection, checkpoints and the FRL exchange all follow (§2). An
+`invalidPassword` problem re-prompts up to 3 times, adopting the fresh
+`auth_state` from the problem body each time. After that the error is
+`MUSE_AUTHERR_INVALID_PASSWORD`, with the problem type and HTTP status
+available. `encryptionUnavailable` maps to `MUSE_AUTHERR_ENCRYPTION`.
+
+**What was verified.** The request shape was confirmed from the
+disassembly of `HatchAuthAPI.confirmPassword` and
+`PasswordEncryptor.envelope`, and nothing was probed on the live API.
+Tests cover two things:
+
+- `tests/test_auth.c` decrypts the captured envelope with a fixture key.
+- `tests/cli/mock_auth.py password` decrypts it with an independent
+  pure-Python implementation.
+
+Whether the live server accepts the envelope is [B] until the first real
+login.
+
+### 1.2 Errors
 
 Errors are ProblemDetails, `{type, title, detail, status, …}`. All 65
 `type` → category mappings were extracted from the binary. The library maps
@@ -68,6 +139,8 @@ the ones a client can act on to `MUSE_AUTHERR_*`; see
 | `reactivation_required` | "cancel deletion" screen | `MUSE_AUTHERR_UNSUPPORTED_STEP`. Not done automatically: it would change account state. |
 | `requires_birthday` / `requires_name` / `requires_consent` / `ntp_upsell*` / `completion_handle` | registration and linking screens | `MUSE_AUTHERR_UNSUPPORTED_STEP` |
 | `invalidCode` problem | re-prompt | re-prompts up to 3 times, adopting a fresh `auth_state` when the server sends one |
+| `contactPointRequiresPasswordLogin` problem from send_otp | password field | `MUSE_PROMPT_PASSWORD`, then confirm_password (§1.1) |
+| `invalidPassword` problem | re-prompt | re-prompts up to 3 times, adopting the new `auth_state`; then `MUSE_AUTHERR_INVALID_PASSWORD` |
 | `flow: register` or `signs_up_on_web` from send_otp | sign-up | `MUSE_AUTHERR_NO_ACCOUNT` |
 
 The library sends the `supports_*` capability flags as `false`, except
@@ -83,7 +156,6 @@ cannot show. `supported_landing_presentations` is `["standard"]`.
 | Security-key 2FA | WebAuthn | filtered out; use SMS, TOTP or recovery codes. With only a key enrolled: `MUSE_AUTHERR_TWO_FACTOR`, so add another method in Meta Accounts Center. |
 | Checkpoint | web page on `auth.meta.com` shown in a web view; the app's `hatch://frl_login` deep link is disabled in this build | the URL is handed to the embedder to open in any browser. Once the check is complete, run the login again. Polling `/hatch/checkpoint/status` is not implemented, because a re-login does the same job. |
 | SSO from the Facebook, Instagram or Google apps (`sso_exchange`, `dbl_*`) | inter-app handoff and saved device logins | not offered; the one-time code works for the same accounts |
-| Password login (`confirm_password`) | needs the `password_encryption` (#PWD_BROWSER) envelope, which has not been reverse engineered | not implemented; `MUSE_AUTHERR_PASSWORD_ONLY` |
 | Sign-up, age/birthday, name, ToS, account linking, reactivation | multi-screen web or native flows that change account state | `MUSE_AUTHERR_UNSUPPORTED_STEP` / `NO_ACCOUNT`: finish once in the official app, then log in here |
 | 16.1 "login appearance" web view for muse.ai | a web view | the native OTP endpoints are still present in 16.1 and are used instead [K, strings] |
 | Device id | the app uses its own installation id | the embedder supplies a persisted random UUID (`device_id`). `waterfall_id` is a fresh UUID per attempt. `caa_reg_entry_point` (analytics) is omitted. |
@@ -100,7 +172,13 @@ login path. The Info.plist client tokens are not used.
   `muse_auth_refresh` return them; `muse_tokens_free` wipes them.
 - Intermediate secrets are wiped from memory once the attempt ends:
   - the flow token, datr and auth_state;
-  - typed codes and the request bodies that carried them.
+  - typed codes and the request bodies that carried them;
+  - the password, the AES key, the ephemeral key and the envelope. The
+    password is read into a library buffer, encrypted at once, and that
+    buffer is wiped before the request is sent. It never leaves the
+    process in clear and is never logged or returned.
+- `muse-cli` reads the password with terminal echo off and keeps it
+  only in that library buffer.
 - Log lines carry endpoint paths, HTTP statuses, problem types and route
   names only. The test suite checks the log against every secret it uses.
 - `muse_http_header_is_secret()` lets embedders that log requests redact
@@ -122,5 +200,6 @@ login path. The Info.plist client tokens are not used.
 | Request/response schemas, envelope, error types | [K] from the binary |
 | State machine, all branches | tested against a scripted server (`tests/test_auth.c`), under ASan/UBSan and `leaks` |
 | `muse-cli` login, vms, refresh-on-401, logout | tested end to end against `tests/cli/mock_auth.py` over real sockets |
-| Live login against Meta | [B] pending; needs the account owner to type the email and code |
+| Password login (fallback, envelope, retries, 2FA chain) | tested offline: `tests/test_auth.c` and `mock_auth.py password`, envelope decrypted by both |
+| Live login against Meta | [B] pending; needs the account owner to type the email and the code or password. A live attempt reached send_otp, which asked for a password; that is what led to §1.1. |
 | Whether the server accepts our User-Agent and the minimal capability flags | [B] unverified until the live test |

@@ -14,7 +14,8 @@ engineered from the macOS app (see [docs/RECON.md](docs/RECON.md)).
   for TLS, `/dev/urandom` and `CLOCK_MONOTONIC`. It is kept separate
   from the core and is C99.
 - **Native login** (`include/muse/muse_auth.h`): Meta's email/phone
-  one-time-code login, 2FA (SMS/TOTP/recovery codes), account selection,
+  one-time-code login with a password fallback for accounts that need
+  one, 2FA (SMS/TOTP/recovery codes), account selection,
   token refresh and VM lookup, with a built-in HTTP/1.1 client. Tokens
   are handed to you; the library never stores them. See
   [docs/AUTH.md](docs/AUTH.md).
@@ -50,7 +51,7 @@ Tested configurations, all with `-Wall -Wextra -Werror`:
 ## Using the CLI
 
 ```sh
-./examples/cli/muse-cli login            # prompts for email/phone and the code
+./examples/cli/muse-cli login            # prompts for email/phone, then the code or password
 ./examples/cli/muse-cli vms              # list the account's VMs
 ./examples/cli/muse-cli send "hello"     # streams the reply to stdout
 ./examples/cli/muse-cli listen           # follow the chat
@@ -58,8 +59,11 @@ Tested configurations, all with `-Wall -Wextra -Werror`:
 ./examples/cli/muse-cli logout           # end the session, delete the file
 ```
 
-`login` asks for your email or phone number and the code Meta sends
-you; codes are not echoed. The session (refresh token, access token and
+`login` asks for your email or phone number, then for the code Meta sends
+you. If your account needs a password, it asks for the password instead,
+and then for a two-factor code if you have 2FA on. Neither codes nor
+passwords are echoed. The password is encrypted the way the app does it
+before it leaves the process, and it is never stored or logged. The session (refresh token, access token and
 a random device id) is saved in a mode-0600 file. The path is `-t FILE`,
 else `$MUSE_TOKEN_FILE`, else `~/.config/muse-cli/session`. Chat commands
 use the account's default VM and refresh the access token once if it has
@@ -130,6 +134,7 @@ include/muse/muse.h        public API (documented in the header)
 include/muse/muse_json.h   public allocation-free JSON reader
 src/core/                  the library (C89, no I/O)
   mu_sha256 mu_sha1 mu_aesgcm mu_x25519   crypto
+  mu_nacl                  BLAKE2b, XSalsa20-Poly1305, sealed box
   mu_noise                 Noise XX initiator, CipherState
   mu_pb mu_proto           protobuf, chunking/reassembly, ServiceFrame
   mu_ws                    URL parsing, HTTP upgrade, RFC 6455 framing
@@ -259,9 +264,12 @@ What you need to provide on a new platform:
 - The library never persists credentials. `muse_auth` returns tokens to
   you, and the client asks your callback for gateway credentials on
   every connect. The CLI keeps its session in a 0600 file it chooses.
-- **Login** follows the app's native one-time-code flow. Passkeys,
-  security keys, password login and browser checkpoints are not
-  portable; [docs/AUTH.md](docs/AUTH.md) lists the fallback for each.
+- **Login** follows the app's native one-time-code flow. When the server
+  asks for a password, the password is sent in the app's encrypted
+  `#PWD_BROWSER` form. That needs a wall clock: set
+  `muse_auth_config.unix_time`. Passkeys, security keys and browser
+  checkpoints are not portable; [docs/AUTH.md](docs/AUTH.md) lists the
+  fallback for each.
 - **Transport trust:** TLS authenticates the ingress (Meta).
 - **End-to-end trust:** Noise authenticates the *channel*, but the VM's
   static key is not pinned by anything this library knows. For standard
@@ -296,11 +304,16 @@ What you need to provide on a new platform:
   - NDJSON split mid-line, lane filtering, cursors;
   - heartbeat and heartbeat timeout, request timeout, tampered
     ciphertext, server close, reconnect.
+- `test_crypto` also covers BLAKE2b, Poly1305 and sealed boxes against
+  libsodium-generated vectors.
 - `test_auth`: every login branch against a scripted server (2FA,
   account selection, checkpoint, retries, FRL exchange, errors), refresh,
   logout, VM parsing and gateway derivation. It also covers the HTTP/1.1
   client (chunked, Content-Length, close-delimited and malformed
-  responses) and checks that no secret reaches the log.
+  responses) and checks that no secret reaches the log. The password
+  fallback is covered too: the captured envelope is decrypted with a
+  fixture key, and the tests also check wrong-password retries, a
+  password followed by 2FA, and missing or bad keys.
 
 ## License / provenance
 
