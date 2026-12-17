@@ -215,11 +215,10 @@ The gateway needs three things: a `vm_id`, a **VM gateway auth token**, and opti
 - **Speech recognition:** `voice.dictation`, POST `/api/voice/dictation?sample_rate_hz=24000`. The request body streams PCM16 as BodyChunks, and the response is NDJSON (`partial` / `final` / `error` / `session`).
 - **Text-to-speech:** `voice.speak`, POST `/api/voice/speak` `{voice_id,text,format:"mp3",stream:true}`, returns binary `audio/mpeg` of at most 4 MiB. Decoding MP3 would need a vendored public-domain decoder (minimp3), or a PCM format, if the server offers one **[G]**.
 - **[B]** The web UI uses `voice.dictation` only for confidential VMs; standard VMs use Voyager, which needs a Meta token. Whether standard VMs serve dictation will only be known from a live test.
-- Voyager speech recognition: `wss://shortwave.meta.ai/voyager/v1/asr/duplex`. The first JSON frame carries `audioEncoding:"PCM_16KHZ"` and a Meta access token; audio follows as binary PCM16 at 16 kHz. Out of scope, because it needs a Meta token.
+- Voyager speech recognition: `wss://shortwave.meta.ai/voyager/v1/asr/duplex`. The first JSON frame carries `audioEncoding:"PCM_16KHZ"` and a Meta access token; audio follows as binary PCM16 at 16 kHz. Not implemented; native uses the ABRA token for it.
+- HTTPS TTS fallback: `POST https://api.meta.ai/proton/hatch/voice/tts/stream` (ABRA bearer, SSE of base64 MP3 deltas).
 
-**Milestone 3 plan.**
-- Primary: implement voice lite. This means full-duplex exchange of audio frames over the gateway; streaming upload and download can overlap.
-- Optional: the WebRTC call, as a separate effort.
+**Milestone 3** implemented voice lite. The full findings, evidence tags and design are in [VOICE.md](VOICE.md).
 
 ## 9. Implications for the C library
 
