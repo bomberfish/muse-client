@@ -10,9 +10,9 @@ engineered from the macOS app (see [docs/RECON.md](docs/RECON.md)).
   you can replace). All crypto is in-tree.
 - **No I/O in the core.** Sockets, TLS, randomness and the clock come
   from callbacks that you, the embedder, provide.
-- **Optional POSIX backend** (`backends/posix`): TCP plus mbedTLS 4.x
-  for TLS, `/dev/urandom` and `CLOCK_MONOTONIC`. It is kept separate
-  from the core and is C99.
+- **Optional backends**, kept separate from the core (see
+  [Backends](#backends)): POSIX (`backends/posix`: sockets + mbedTLS 4.x,
+  C99) and Win32 (`backends/win32`: Winsock2 + Schannel, C89).
 - **Native login** (`include/muse/muse_auth.h`): Meta's email/phone
   one-time-code login with a password fallback for accounts that need
   one, 2FA (SMS/TOTP/recovery codes), account selection,
@@ -42,6 +42,9 @@ make check           # unit tests + end-to-end tests against a mock gateway
 make cli MBEDTLS=/opt/homebrew/opt/mbedtls   # POSIX backend + muse-cli
 make mock-gw         # tests/cli/mock_gw_server (mock gateway on a TCP port)
 sh tests/cli/voice_e2e.sh   # muse-cli voice runs against the mocks (needs sox)
+make win32 CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar \
+     RANLIB=x86_64-w64-mingw32-ranlib   # Win32 backend + its test .exe
+make win32-check     # mingw x86_64 + i686 builds, tests under Wine
 ```
 
 You can override `CC`, `CFLAGS`, `AR` and `RANLIB`. The Makefile is
@@ -56,6 +59,7 @@ Tested configurations, all with `-Wall -Wextra -Werror`:
 | GCC 16 (arm64) | `-std=c89 -pedantic -O2` | clean, all tests pass |
 | clang + ASan/UBSan | `-std=c89 -O1 -fsanitize=address,undefined` | no findings |
 | macOS `leaks` | test_client, test_auth, test_voice | 0 leaks |
+| mingw-w64 GCC 16 (x86_64, i686) | `-std=c89 -pedantic -O2` | core + Win32 backend clean; tests pass under Wine |
 
 ## Using the CLI
 
@@ -173,10 +177,12 @@ src/core/                  the library (C89, no I/O)
   mu_auth mu_http          native login, refresh, VM lookup; HTTP/1.1
   mu_json mu_util          JSON, buffers, encoders
 backends/posix/            optional: sockets + mbedTLS, urandom, clock
+backends/win32/            optional: Winsock2 + Schannel, BCrypt, QPC
 examples/cli/              muse-cli
 tests/                     vectors (Node crypto, protoc) + mock gateway
 tests/cli/                 mock login/TTS server, mock gateway server,
                            voice end-to-end script
+tests/win32/               Win32 backend tests (run under Wine)
 ```
 
 **Event-driven core.** The client is a state machine:
@@ -258,7 +264,7 @@ What you need to provide on a new platform:
    no TLS, because doing TLS well is a large job and the right choice
    differs per platform. Options:
    - mbedTLS (the POSIX backend), BearSSL or wolfSSL on small systems;
-   - the OS's own TLS stack;
+   - the OS's own TLS stack (Schannel in the Win32 backend);
    - a TLS-terminating proxy on the local network.
 
    The ingress requires TLS 1.2 or later with modern ciphers. Old
@@ -266,6 +272,52 @@ What you need to provide on a new platform:
    native TLS is too old.
 3. A millisecond clock (optional, but needed for timeouts and the
    heartbeat). Wrap-around at 2^32 is handled.
+
+## Backends
+
+A backend fills in `muse_platform` (random, clock, log) and a
+`muse_transport`. All backends share one interface:
+`muse_<name>_platform(p, max_log_level)`, `muse_<name>_tls_new(ca_file,
+connect_timeout_ms, &t)`, `_tls_transport(t, &tr)`, `_tls_error(t)` and
+`_tls_free(t)`. A NULL CA file means `$MUSE_CA_FILE`, else the system
+trust store.
+
+| backend | status | TLS | random / clock | language |
+|---|---|---|---|---|
+| `backends/posix` | done; used by `muse-cli`, live-tested | mbedTLS 4.x, TLS 1.2/1.3 | `/dev/urandom`, `CLOCK_MONOTONIC` | C99 (mbedTLS headers) |
+| `backends/win32` | done; tested under Wine against local TLS servers and the mock gateway, not yet on real Windows or the live service | Schannel: TLS 1.2, plus 1.3 through `SCH_CREDENTIALS` where the OS has it; chain and host name checked with CryptoAPI | `BCryptGenRandom` (CryptGenRandom fallback), `QueryPerformanceCounter` (GetTickCount64/GetTickCount fallback) | C89; mingw-w64 and MSVC |
+| `backends/bearssl` | planned; BearSSL is not vendored | BearSSL over a caller-provided byte transport, no malloc | from the host | C89 |
+| WASM | idea (roadmap) | see below | `crypto.getRandomValues`, `performance.now` | C89 core via Emscripten |
+
+**Win32 notes.** Needs Windows 7 or later: Schannel has no TLS 1.2
+before that. Link `ws2_32 secur32 crypt32 advapi32` (with MSVC, `#pragma
+comment(lib)` does it). Revocation is not checked, the same as the POSIX
+backend. With a CA file, the chain must end in one of its certificates
+and the Windows root store is ignored. Everything else uses the system
+store. `tests/win32/run.sh` builds the code with `-Werror` and runs it
+under Wine in a throwaway prefix:
+- the platform hooks;
+- TLS 1.2 and 1.3 echo against `openssl s_server`;
+- refusal of a certificate from a foreign CA and of a wrong host name;
+- a full Noise + chat session against the mock gateway, over `ws://` and
+  over `wss://` (socat terminates TLS).
+
+**WASM (roadmap, not implemented).** The idea is to compile the C89 core
+with Emscripten and use [libcurl.js](https://github.com/ading2210/libcurl.js/)
+as the transport. libcurl.js runs libcurl in the browser and tunnels TCP
+through a WebSocket proxy (wisp), with TLS done inside WASM by
+mbedTLS/libcurl. That gives a real end-to-end TLS stream to
+`hatch.metaaivm.com`, so the core could keep using
+`MUSE_TRANSPORT_STREAM` and the HTTPS login and TTS calls in `muse_auth`
+would work the same as on native. Tradeoffs:
+- It needs a wisp proxy. The proxy sees only TLS ciphertext, but it
+  learns the destination and the timing.
+- libcurl.js is asynchronous, while the core's `recv` callback is
+  synchronous. Drive the client with `muse_feed()`/`muse_tick()` from the
+  JS callbacks instead of `muse_poll()`.
+- The alternative needs no proxy: the browser's own `WebSocket` with
+  `MUSE_TRANSPORT_WEBSOCKET` covers the gateway. Login and TTS would then
+  go through `fetch`, which CORS may block outside muse.ai.
 
 ### Portability notes and tradeoffs
 
@@ -359,6 +411,8 @@ What you need to provide on a new platform:
 - `tests/cli/voice_e2e.sh`: `muse-cli` voice turns over real sockets
   against `mock_gw_server` and `mock_auth.py`, including the HTTPS TTS
   fallback and token refresh.
+- `tests/win32/run.sh` (`make win32-check`): the Win32 backend under
+  Wine (see [Backends](#backends)).
 
 ## License / provenance
 
