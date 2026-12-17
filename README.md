@@ -1,7 +1,7 @@
 # muse-client
 
 A small, portable C client library for Muse (Meta's agent app, internally
-"Endo"/"Hatch"): chat now, voice later. The protocol was reverse
+"Endo"/"Hatch"): chat, login and half-duplex voice. The protocol was reverse
 engineered from the macOS app (see [docs/RECON.md](docs/RECON.md)).
 
 - **Core library:** ISO C89 with `-pedantic`, no platform headers, no
@@ -19,13 +19,20 @@ engineered from the macOS app (see [docs/RECON.md](docs/RECON.md)).
   token refresh and VM lookup, with a built-in HTTP/1.1 client. Tokens
   are handed to you; the library never stores them. See
   [docs/AUTH.md](docs/AUTH.md).
+- **Voice lite** (`include/muse/muse_voice.h`, `muse_audio.h`): server
+  speech recognition (`voice.dictation`), a chat turn flagged as
+  dictated, and speech synthesis to MP3 (`voice.speak`, or the HTTPS TTS
+  endpoint via `muse_auth_tts`). There is no audio I/O and no MP3
+  decoder in the core; WAV parsing and resampling to 24 kHz mono are
+  included. See [docs/VOICE.md](docs/VOICE.md).
 - **CLI example** (`examples/cli/muse-cli`): log in, send a message and
-  stream the reply, listen to the chat, or dump history.
+  stream the reply, listen to the chat, dump history, dictate, speak, or
+  run a whole voice turn from a WAV file or a microphone pipe.
 
-Status: chat and login work end to end against mock servers
-(`make check`, `tests/cli/mock_auth.py`). TLS and the WebSocket upgrade
-to the real gateway have been exercised; the live login and chat test is
-pending. Voice is milestone 3.
+Status: login and chat have passed a live test. Voice works end to end
+against mock servers (`make check`, `tests/cli/voice_e2e.sh`); whether
+standard VMs serve `voice.dictation` and `voice.speak` still needs a live
+test (docs/VOICE.md, [B]).
 
 ## Build
 
@@ -33,6 +40,8 @@ pending. Voice is milestone 3.
 make                 # libmuse.a (core only)
 make check           # unit tests + end-to-end tests against a mock gateway
 make cli MBEDTLS=/opt/homebrew/opt/mbedtls   # POSIX backend + muse-cli
+make mock-gw         # tests/cli/mock_gw_server (mock gateway on a TCP port)
+sh tests/cli/voice_e2e.sh   # muse-cli voice runs against the mocks (needs sox)
 ```
 
 You can override `CC`, `CFLAGS`, `AR` and `RANLIB`. The Makefile is
@@ -46,7 +55,7 @@ Tested configurations, all with `-Wall -Wextra -Werror`:
 | Apple clang (arm64) | `-std=c89 -pedantic -O2` | clean, all tests pass |
 | GCC 16 (arm64) | `-std=c89 -pedantic -O2` | clean, all tests pass |
 | clang + ASan/UBSan | `-std=c89 -O1 -fsanitize=address,undefined` | no findings |
-| macOS `leaks` | test_client, test_auth | 0 leaks |
+| macOS `leaks` | test_client, test_auth, test_voice | 0 leaks |
 
 ## Using the CLI
 
@@ -57,7 +66,24 @@ Tested configurations, all with `-Wall -Wextra -Werror`:
 ./examples/cli/muse-cli listen           # follow the chat
 ./examples/cli/muse-cli history 5        # raw JSON events
 ./examples/cli/muse-cli logout           # end the session, delete the file
+./examples/cli/muse-cli dictate in.wav   # speech to text
+./examples/cli/muse-cli -o hi.mp3 speak "hello"   # text to speech (MP3)
+./examples/cli/muse-cli -o reply.mp3 voice in.wav # a whole voice turn
+rec -q -t raw -r 24000 -e signed -b 16 -c 1 - | ./examples/cli/muse-cli voice -
 ```
+
+Voice input is a WAV file (PCM 8/16/24/32-bit or float, any rate and
+channel count; it is converted to mono 24 kHz) or `-` for stdin, which
+takes WAV or raw signed 16-bit mono at 24 kHz. With a microphone pipe,
+Ctrl-C (or the end of the input) ends the recording. WAV files are sent
+at real-time pace, like a microphone; `-f` sends them as fast as
+possible. The reply is written as MP3 to `-o FILE` (default `reply.mp3`;
+`-` for stdout, e.g. `| mpg123 -`); play it with `afplay`, `mpg123` or
+`ffplay`. Speech synthesis uses the VM first and falls back to the HTTPS
+TTS endpoint with the session's access token (`MUSE_TTS=auto|vm|https`).
+`MUSE_VOICE_ID` overrides the VM's active voice, and
+`MUSE_OUTPUT_MODALITY` (default `voice`; empty to omit) is sent with the
+voice turn's message.
 
 `login` asks for your email or phone number, then for the code Meta sends
 you. If your account needs a password, it asks for the password instead,
@@ -132,6 +158,9 @@ TLS WebSocket   wss://hatch.metaaivm.com/v1/noise?vm_id=..&auth_token=..&app_id=
 ```
 include/muse/muse.h        public API (documented in the header)
 include/muse/muse_json.h   public allocation-free JSON reader
+include/muse/muse_auth.h   native login, VM lookup, HTTPS TTS
+include/muse/muse_voice.h  dictation, speak, active voice
+include/muse/muse_audio.h  WAV parse/write, mono 16-bit, resampler
 src/core/                  the library (C89, no I/O)
   mu_sha256 mu_sha1 mu_aesgcm mu_x25519   crypto
   mu_nacl                  BLAKE2b, XSalsa20-Poly1305, sealed box
@@ -140,11 +169,14 @@ src/core/                  the library (C89, no I/O)
   mu_ws                    URL parsing, HTTP upgrade, RFC 6455 framing
   mu_client                connection state machine, streams, timers
   mu_chat                  JSON calls, chat helpers
+  mu_voice mu_audio        voice lite; PCM helpers (integer only)
   mu_auth mu_http          native login, refresh, VM lookup; HTTP/1.1
   mu_json mu_util          JSON, buffers, encoders
 backends/posix/            optional: sockets + mbedTLS, urandom, clock
 examples/cli/              muse-cli
 tests/                     vectors (Node crypto, protoc) + mock gateway
+tests/cli/                 mock login/TTS server, mock gateway server,
+                           voice end-to-end script
 ```
 
 **Event-driven core.** The client is a state machine:
@@ -313,7 +345,20 @@ What you need to provide on a new platform:
   responses) and checks that no secret reaches the log. The password
   fallback is covered too: the captured envelope is decrypted with a
   fixture key, and the tests also check wrong-password retries, a
-  password followed by 2FA, and missing or bad keys.
+  password followed by 2FA, and missing or bad keys. It also covers the HTTPS
+  TTS fallback: SSE framing (LF and CRLF), `tts.done` and `[DONE]`,
+  base64 errors and a rejected token.
+- `test_voice`: dictation against the mock gateway. It covers the PCM
+  s16le upload in chunks, the empty end-of-body chunk, the NDJSON
+  session, partial, final and error records, 404 and disabled codes
+  mapped to `MUSE_EUNSUPPORTED`, resets, the final-transcript deadline
+  and cancellation. For speak it covers the `audio/mpeg` check, a JSON
+  error in a 200 response and the 4 MiB cap. It also covers the active
+  voice, the voice chat metadata, and the WAV parser, header writer,
+  downmix and resampler.
+- `tests/cli/voice_e2e.sh`: `muse-cli` voice turns over real sockets
+  against `mock_gw_server` and `mock_auth.py`, including the HTTPS TTS
+  fallback and token refresh.
 
 ## License / provenance
 

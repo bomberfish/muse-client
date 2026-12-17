@@ -53,6 +53,16 @@ then ok "dictate: raw s16le on stdin"
 else bad "dictate raw"; cat "$D/out"; fi
 sleep 0.2
 
+if command -v say >/dev/null 2>&1 &&
+   say -o "$D/say.wav" --data-format=LEI16@24000 "hello there"; then
+    gw
+    if "$CLI" -f dictate "$D/say.wav" >"$D/out" 2>&1 &&
+       grep -q "^heard [1-9][0-9]* samples" "$D/out"; then
+        ok "dictate: macOS say WAV (JUNK/FLLR chunks)"
+    else bad "dictate say"; cat "$D/out"; fi
+    sleep 0.2
+fi
+
 gw nospeak
 if MUSE_TTS=vm "$CLI" speak hi >"$D/out" 2>&1; then bad "speak 404"
 elif grep -q "unsupported (HTTP 404) \[not_found\]" "$D/out"; then

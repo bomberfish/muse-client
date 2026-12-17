@@ -268,8 +268,9 @@ Core (C89, no I/O): `include/muse/muse_voice.h`.
   through the auth HTTP layer (a buffered response, then the SSE events
   are decoded).
 - Audio helpers (`include/muse/muse_audio.h`):
-  - a RIFF/WAVE parser (PCM 8/16/24/32-bit, any rate, any channel count;
-    `WAVE_FORMAT_EXTENSIBLE` with the PCM sub-format);
+  - a RIFF/WAVE parser (PCM 8/16/24/32-bit or 32-bit float, any rate,
+    any channel count; `WAVE_FORMAT_EXTENSIBLE` with a PCM or float
+    sub-format);
   - a WAV header writer;
   - a converter to mono s16le at any rate (downmix, then linear
     interpolation, all integer math).
@@ -293,3 +294,32 @@ The core has no platform audio APIs. The CLI reads a WAV file, or raw
 24 kHz s16le from stdin (so `sox`/`rec` can capture the microphone), and
 writes MP3. Live microphone capture and playback therefore come from
 external tools, not from the library.
+
+### CLI (`examples/cli/muse-cli`)
+
+- `dictate IN`: prints the transcript.
+- `speak "text"`: writes an MP3.
+- `voice IN`: runs one voice turn. It dictates, sends the transcript with
+  `thread_is_dictation_used` and `output_modality:"voice"`, prints the
+  reply, then speaks the reply to MP3.
+- WAV files are paced to real time (`-f` disables pacing). Raw stdin is
+  read as it arrives while the connection keeps being polled. Ctrl-C ends
+  the recording: SIGINT is installed without `SA_RESTART`, so a blocking
+  read is interrupted.
+- Speech synthesis tries the VM first. On any failure (for example
+  `MUSE_EUNSUPPORTED` for 404) it uses HTTPS TTS on a second TLS
+  connection with the session's access token. On a rejected token it
+  refreshes once and saves the new token to the session file.
+  `MUSE_TTS=https speak` needs no VM connection at all.
+- Every failure is reported with the exact HTTP status and error code,
+  e.g. `VM speak failed: unsupported (HTTP 404) [not_found]`. This is the
+  evidence needed for [B].
+
+### Live test
+
+```sh
+say -o in.wav --data-format=LEI16@24000 "What is the capital of France?"
+./examples/cli/muse-cli -v -o reply.mp3 voice in.wav && afplay reply.mp3
+# microphone (Ctrl-C to stop talking):
+rec -q -t raw -r 24000 -e signed -b 16 -c 1 - | ./examples/cli/muse-cli -v voice -
+```
