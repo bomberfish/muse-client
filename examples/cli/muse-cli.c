@@ -1,6 +1,7 @@
 /* muse-cli - minimal command-line Muse chat client (POSIX example).
  *
- *   muse-cli [-v] [-t FILE] login            log in (email/phone + code)
+ *   muse-cli [-v] [-t FILE] login            log in (email/phone + code or
+ *                                            password)
  *   muse-cli [-v] [-t FILE] logout           end the session, delete FILE
  *   muse-cli [-v] [-t FILE] vms              list the account's VMs
  *   muse-cli [-v] [-t FILE] send "message"   send one message, stream reply
@@ -26,6 +27,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "muse/muse.h"
@@ -271,6 +273,10 @@ static int ui_prompt(void *user, int kind, const char *hint, char *buf,
     case MUSE_PROMPT_OTP:
         snprintf(label, sizeof label, "Login code (input hidden): ");
         return read_line(label, buf, cap, 1);
+    case MUSE_PROMPT_PASSWORD:
+        /* straight into the library's buffer, which it wipes after use */
+        snprintf(label, sizeof label, "Password (input hidden): ");
+        return read_line(label, buf, cap, 1);
     default:
         snprintf(label, sizeof label, "Two-factor code%s%s%s (input hidden): ",
                  hint ? " (" : "", hint ? hint : "", hint ? ")" : "");
@@ -330,6 +336,13 @@ static void auth_report(muse_auth *au, const char *what, int rc)
     fputc('\n', stderr);
 }
 
+static unsigned long unix_now(void *user)
+{
+    time_t t = time(NULL);
+    (void)user;
+    return t > 0 ? (unsigned long)t : 0UL; /* POSIX: seconds since epoch */
+}
+
 static muse_auth *auth_open(const muse_platform *pf, muse_posix_tls *tls,
                             const session *s)
 {
@@ -343,6 +356,7 @@ static muse_auth *auth_open(const muse_platform *pf, muse_posix_tls *tls,
     ac.api_base = getenv("MUSE_API_BASE");
     ac.proton_url = getenv("MUSE_PROTON_URL");
     ac.device_id = s->device_id[0] ? s->device_id : NULL;
+    ac.unix_time = unix_now;
     if (muse_auth_new(&ac, &au) != MUSE_OK)
         return NULL;
     return au;
