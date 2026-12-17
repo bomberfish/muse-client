@@ -45,6 +45,11 @@ void mu_buf_wipe_free(mu_buf *b);
 void mu_buf_put_urlenc(mu_buf *b, const char *s);
 /* Standard base64 with padding. */
 void mu_buf_put_base64(mu_buf *b, const mu_u8 *data, size_t n);
+/* Decode standard base64 (padding optional, no white space) into out.
+ * Returns the decoded length, or -1 if invalid or longer than cap. */
+long mu_base64_decode(const char *s, size_t n, mu_u8 *out, size_t cap);
+/* Decode hex (either case); n must be even. Returns length or -1. */
+long mu_hex_decode(const char *s, size_t n, mu_u8 *out, size_t cap);
 /* Lowercase hex. */
 void mu_buf_put_hex(mu_buf *b, const mu_u8 *data, size_t n);
 /* RFC 4122 v4 UUID from 16 random bytes. */

@@ -4,7 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "muse/muse_auth.h"
+#include "muse/muse_json.h"
 #include "../src/core/mu_http.h"
+#include "../src/core/mu_crypto.h"
 
 static int failures = 0;
 
@@ -21,6 +23,8 @@ static int failures = 0;
 #define S_NOTARY  "NOTARYTOK111"
 #define S_CODE    "424242"
 #define S_EMAIL   "someone@example.invalid"
+/* fixture password (not anyone's real one); spaces must survive as typed */
+#define S_PW      " Fixture pw#1 "
 
 /* ---- scripted HTTP ------------------------------------------------------- */
 
@@ -159,7 +163,8 @@ static int p_random(void *user, unsigned char *buf, size_t n)
 static int log_clean(void)
 {
     static const char *const S[] = { S_FLOW, S_DATR, S_ABRA, S_FRL, S_REFRESH,
-                                     S_GW, S_NOTARY, S_CODE, S_EMAIL, NULL };
+                                     S_GW, S_NOTARY, S_CODE, S_EMAIL,
+                                     "Fixture pw", "PWD_BROWSER", NULL };
     size_t i;
     for (i = 0; S[i]; i++)
         if (strstr(logbuf, S[i])) {
@@ -168,6 +173,16 @@ static int log_clean(void)
         }
     return 1;
 }
+
+#define FIXED_TIME 1700000123UL
+
+static unsigned long p_time(void *user)
+{
+    (void)user;
+    return FIXED_TIME;
+}
+
+static int with_clock = 1;
 
 static muse_auth *mk(mock *m, const step *steps, size_t n)
 {
@@ -183,6 +198,7 @@ static muse_auth *mk(mock *m, const step *steps, size_t n)
     cfg.http_user = m;
     cfg.device_id = "11111111-2222-4333-8444-555555555555";
     cfg.user_agent = "test-agent/1";
+    cfg.unix_time = with_clock ? p_time : NULL;
     if (muse_auth_new(&cfg, &a) != MUSE_OK)
         return NULL;
     return a;
@@ -446,6 +462,244 @@ static void test_login_checkpoint(void)
           muse_auth_error(a) == MUSE_AUTHERR_CHECKPOINT &&
           strcmp(muse_auth_checkpoint_url(a), "https://auth.meta.com/checkpoint/x") == 0 &&
           strcmp(u.checkpoint, "https://auth.meta.com/checkpoint/x") == 0);
+    muse_auth_free(a);
+}
+
+/* ---- password login ------------------------------------------------------- */
+
+/* Server key pair: sk[i] = 0x40 + i; public key (base64) below. */
+#define PW_PK_B64 "eaYx7t4b+cmPEgMs3q3Q56B5OY/HhriMyEbsia+FpRo="
+#define PW_PK_HEX "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a"
+#define START_PW(pk) { "POST", "/hatch/auth/start", 200, \
+    "{\"access_token\":\"" S_FLOW "\",\"password_encryption\":" \
+    "{\"key_id\":7,\"public_key\":\"" pk "\"}}" }
+#define SEND_NEEDS_PW { "POST", "/hatch/auth/send_otp", 400, \
+    "{\"type\":\"contactPointRequiresPasswordLogin\",\"title\":\"Password\"," \
+    "\"detail\":\"Enter your password to continue.\",\"status\":400," \
+    "\"password_login_available\":true,\"auth_state\":\"PWSTATE1\"}" }
+#define PW_WRONG(st) { "POST", "/hatch/auth/confirm_password", 400, \
+    "{\"type\":\"invalidPassword\",\"detail\":\"wrong\",\"auth_state\":\"" st "\"}" }
+
+/* Decrypt the #PWD_BROWSER envelope in a captured confirm_password body
+ * the way the server would. Returns 1 when it holds want_pw. */
+static int envelope_ok(const char *body, const char *want_pw)
+{
+    static const char pre[] = "#PWD_BROWSER:5:1700000123:";
+    char env[1024];
+    mu_u8 bin[700], sk[32], key[32], iv[12], pt[600];
+    muse_json_val v;
+    long n;
+    size_t ct_len;
+    mu_gcm g;
+    int i;
+
+    if (muse_json_get(body, strlen(body), "password", &v) != 0 ||
+        muse_json_str(&v, env, sizeof env) <= 0)
+        return 0;
+    if (strncmp(env, pre, sizeof pre - 1) != 0)
+        return 0;
+    n = mu_base64_decode(env + sizeof pre - 1, strlen(env) - (sizeof pre - 1),
+                         bin, sizeof bin);
+    if (n < 4 + 80 + 16 || bin[0] != 1 || bin[1] != 7 || bin[2] != 80 ||
+        bin[3] != 0)
+        return 0;
+    for (i = 0; i < 32; i++)
+        sk[i] = (mu_u8)(0x40 + i);
+    {
+        mu_u8 pk[32];
+        mu_x25519_base(pk, sk);
+        if (mu_box_seal_open(key, bin + 4, 80, pk, sk) != 0)
+            return 0;
+    }
+    ct_len = (size_t)n - 100;
+    memset(iv, 0, sizeof iv);
+    mu_gcm_init(&g, key);
+    if (mu_gcm_decrypt(&g, iv, (const mu_u8 *)"1700000123", 10, bin + 100,
+                       ct_len, bin + 84, pt) != 0)
+        return 0;
+    return ct_len == strlen(want_pw) && memcmp(pt, want_pw, ct_len) == 0;
+}
+
+static void test_login_password(void)
+{
+    static const step S[] = {
+        CONSENT_OK, START_PW(PW_PK_B64), SEND_NEEDS_PW,
+        { "POST", "/hatch/auth/confirm_password", 200, SESSION_ABRA }
+    };
+    mock m;
+    ui_state u;
+    muse_auth_ui ui;
+    muse_tokens t;
+    muse_auth *a = mk(&m, S, N(S));
+    int rc;
+
+    ui_init(&u, NULL);
+    u.codes[0] = S_PW "\n";
+    ui = mkui(&u);
+    logbuf[0] = '\0';
+    rc = muse_auth_login(a, &ui, &t);
+    T("password: falls back from send_otp and logs in",
+      rc == MUSE_OK && m.pos == 4 && !m.mismatch && u.prompts == 2);
+    T("password: tokens", t.access_token && strcmp(t.access_token, S_ABRA) == 0 &&
+          t.refresh_token && strcmp(t.refresh_token, S_REFRESH) == 0);
+    T("password: body shape",
+      strstr(m.last_body[3], "\"auth_state\":\"PWSTATE1\"") &&
+      strstr(m.last_body[3], "\"supports_account_selection\":true") &&
+      strstr(m.last_body[3], "\"supports_muse_link_transparency\":false") &&
+      strstr(m.last_body[3], "\"supports_reactivation\":false") &&
+      strstr(m.last_body[3], "\"waterfall_id\":\"") &&
+      strstr(m.last_body[3], "\"device_id\":\"") &&
+      strcmp(m.last_auth[3], "Bearer " S_FLOW) == 0);
+    T("password: never sent in clear", !strstr(m.last_body[3], "Fixture pw"));
+    T("password: envelope decrypts to the typed password",
+      envelope_ok(m.last_body[3], S_PW));
+    T("password: log has no secrets", log_clean());
+    muse_tokens_free(a, &t);
+    muse_auth_free(a);
+}
+
+static void test_login_password_retry_2fa(void)
+{
+    static const step S[] = {
+        CONSENT_OK, START_PW(PW_PK_HEX), SEND_NEEDS_PW,
+        PW_WRONG("PWSTATE2"),
+        { "POST", "/hatch/auth/confirm_password", 200,
+          "{\"two_factor_required\":true,\"two_factor_state\":\"tfs\","
+          "\"two_factor_methods\":[{\"method_id\":\"m3\",\"method_type\":"
+          "\"TOTP\",\"label\":\"App\"}]}" },
+        { "POST", "/hatch/auth/two_factor", 200,
+          "{\"frl_access_token\":\"" S_FRL "\"}" },
+        { "POST", "/proton/login", 200,
+          "{\"access_token\":\"" S_ABRA "\",\"user_id\":\"7\"}" }
+    };
+    mock m;
+    ui_state u;
+    muse_auth_ui ui;
+    muse_tokens t;
+    muse_auth *a = mk(&m, S, N(S));
+    int rc;
+
+    ui_init(&u, NULL);
+    u.codes[0] = "not it";
+    u.codes[1] = S_PW;
+    u.codes[2] = S_CODE;
+    ui = mkui(&u);
+    logbuf[0] = '\0';
+    rc = muse_auth_login(a, &ui, &t);
+    T("password retry+2fa: ok", rc == MUSE_OK && m.pos == 7 && !m.mismatch);
+    T("password retry+2fa: hex key accepted, first try encrypted",
+      envelope_ok(m.last_body[3], "not it"));
+    T("password retry+2fa: new auth_state adopted",
+      strstr(m.last_body[4], "\"auth_state\":\"PWSTATE2\"") &&
+      envelope_ok(m.last_body[4], S_PW));
+    T("password retry+2fa: 2fa code sent",
+      strstr(m.last_body[5], "\"code\":\"" S_CODE "\"") != NULL);
+    T("password retry+2fa: tokens", t.access_token &&
+          strcmp(t.access_token, S_ABRA) == 0);
+    T("password retry+2fa: log has no secrets", log_clean());
+    muse_tokens_free(a, &t);
+    muse_auth_free(a);
+}
+
+static void test_login_password_failures(void)
+{
+    static const step S1[] = {
+        CONSENT_OK, START_PW(PW_PK_B64), SEND_NEEDS_PW,
+        PW_WRONG("s2"), PW_WRONG("s3"), PW_WRONG("s4")
+    };
+    static const step S2[] = { /* start without password_encryption */
+        CONSENT_OK, START_OK, SEND_NEEDS_PW
+    };
+    static const step S3[] = { /* code_sent false, password available */
+        CONSENT_OK, START_PW(PW_PK_B64),
+        { "POST", "/hatch/auth/send_otp", 200,
+          "{\"auth_state\":\"PWS\",\"flow\":\"login\",\"code_sent\":false,"
+          "\"password_login_available\":true}" },
+        { "POST", "/hatch/auth/confirm_password", 400,
+          "{\"type\":\"encryptionUnavailable\"}" }
+    };
+    static const step S4[] = { /* password required, no state to continue */
+        CONSENT_OK, START_PW(PW_PK_B64),
+        { "POST", "/hatch/auth/send_otp", 400,
+          "{\"type\":\"contactPointRequiresPasswordLogin\"}" }
+    };
+    static const step S5[] = { /* bad key length */
+        CONSENT_OK, START_PW("AAAA"), SEND_NEEDS_PW
+    };
+    mock m;
+    ui_state u;
+    muse_auth_ui ui;
+    muse_tokens t;
+    muse_auth *a;
+    int rc;
+
+    a = mk(&m, S1, N(S1));
+    ui_init(&u, NULL);
+    u.codes[0] = u.codes[1] = u.codes[2] = "wrong";
+    ui = mkui(&u);
+    logbuf[0] = '\0';
+    rc = muse_auth_login(a, &ui, &t);
+    T("password: 3 wrong surfaces invalid password", rc == MUSE_EAUTH &&
+          muse_auth_error(a) == MUSE_AUTHERR_INVALID_PASSWORD &&
+          strcmp(muse_auth_problem_type(a), "invalidPassword") == 0 &&
+          muse_auth_http_status(a) == 400 && m.pos == 6 && !t.access_token &&
+          strstr(m.last_body[5], "\"auth_state\":\"s3\""));
+    T("password: wrong-password log clean", log_clean());
+    muse_auth_free(a);
+
+    a = mk(&m, S2, N(S2));
+    ui_init(&u, NULL);
+    u.codes[0] = S_PW;
+    ui = mkui(&u);
+    rc = muse_auth_login(a, &ui, &t);
+    T("password: no key -> encryption error, no prompt", rc == MUSE_EAUTH &&
+          muse_auth_error(a) == MUSE_AUTHERR_ENCRYPTION && u.prompts == 1);
+    muse_auth_free(a);
+
+    a = mk(&m, S3, N(S3));
+    ui_init(&u, NULL);
+    u.codes[0] = S_PW;
+    ui = mkui(&u);
+    rc = muse_auth_login(a, &ui, &t);
+    T("password: code_sent=false route, server encryption error",
+      rc == MUSE_EAUTH && muse_auth_error(a) == MUSE_AUTHERR_ENCRYPTION &&
+      m.pos == 4 && strstr(m.last_body[3], "\"auth_state\":\"PWS\""));
+    muse_auth_free(a);
+
+    a = mk(&m, S4, N(S4));
+    ui_init(&u, NULL);
+    ui = mkui(&u);
+    rc = muse_auth_login(a, &ui, &t);
+    T("password: no auth_state keeps password-only error", rc == MUSE_EAUTH &&
+          muse_auth_error(a) == MUSE_AUTHERR_PASSWORD_ONLY &&
+          muse_auth_http_status(a) == 400 && u.prompts == 1);
+    muse_auth_free(a);
+
+    a = mk(&m, S5, N(S5));
+    ui_init(&u, NULL);
+    u.codes[0] = S_PW;
+    ui = mkui(&u);
+    rc = muse_auth_login(a, &ui, &t);
+    T("password: malformed key rejected", rc == MUSE_EAUTH &&
+          muse_auth_error(a) == MUSE_AUTHERR_ENCRYPTION && u.prompts == 1);
+    muse_auth_free(a);
+
+    with_clock = 0;
+    a = mk(&m, S1, N(S1));
+    with_clock = 1;
+    ui_init(&u, NULL);
+    u.codes[0] = S_PW;
+    ui = mkui(&u);
+    rc = muse_auth_login(a, &ui, &t);
+    T("password: no clock -> unsupported", rc == MUSE_EUNSUPPORTED &&
+          u.prompts == 1);
+    muse_auth_free(a);
+
+    a = mk(&m, S1, N(S1));
+    ui_init(&u, NULL);
+    ui = mkui(&u); /* no password: the prompt cancels */
+    rc = muse_auth_login(a, &ui, &t);
+    T("password: cancel", rc == MUSE_ECANCELLED && m.pos == 3);
     muse_auth_free(a);
 }
 
@@ -938,6 +1192,9 @@ int main(void)
     test_login_select_account();
     test_login_checkpoint();
     test_login_failures();
+    test_login_password();
+    test_login_password_retry_2fa();
+    test_login_password_failures();
     test_refresh();
     test_fetch_vms();
     test_gateway();

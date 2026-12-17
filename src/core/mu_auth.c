@@ -1,8 +1,9 @@
-/* Native Meta login (one-time code), token refresh and VM lookup. C89.
- * See include/muse/muse_auth.h and docs/AUTH.md. */
+/* Native Meta login (one-time code or password), token refresh and VM
+ * lookup. C89. See include/muse/muse_auth.h and docs/AUTH.md. */
 #include <string.h>
 #include "muse/muse_auth.h"
 #include "muse/muse_json.h"
+#include "mu_crypto.h"
 #include "mu_http.h"
 #include "mu_int.h"
 
@@ -35,6 +36,9 @@ struct muse_auth {
     /* one login attempt; wiped at the end */
     char waterfall[40];
     char *flow_token, *datr;
+    int have_pw_key;
+    unsigned pw_key_id;
+    mu_u8 pw_key[32];
 };
 
 /* ---- helpers ------------------------------------------------------------- */
@@ -317,6 +321,9 @@ static const struct {
     { "twoFactorSendFailed", MUSE_AUTHERR_SEND_FAILED },
     { "methodDoesNotSupportSend", MUSE_AUTHERR_SEND_FAILED },
     { "contactPointRequiresPasswordLogin", MUSE_AUTHERR_PASSWORD_ONLY },
+    { "invalidPassword", MUSE_AUTHERR_INVALID_PASSWORD },
+    { "passwordRequired", MUSE_AUTHERR_INVALID_PASSWORD },
+    { "encryptionUnavailable", MUSE_AUTHERR_ENCRYPTION },
     { "regionNotSupported", MUSE_AUTHERR_REGION },
     { "invalidRequest", MUSE_AUTHERR_INVALID_REQUEST },
     { "missingContactPoint", MUSE_AUTHERR_INVALID_REQUEST },
@@ -477,6 +484,9 @@ static void end_attempt(muse_auth *a)
     sfree(a, &a->flow_token);
     sfree(a, &a->datr);
     mu_wipe(a->waterfall, sizeof a->waterfall);
+    mu_wipe(a->pw_key, sizeof a->pw_key);
+    a->have_pw_key = 0;
+    a->pw_key_id = 0;
 }
 
 void muse_auth_free(muse_auth *a)
@@ -528,7 +538,9 @@ const char *muse_auth_error_name(int c)
     case MUSE_AUTHERR_CHECKPOINT:       return "security checkpoint: open the URL in a browser, then log in again";
     case MUSE_AUTHERR_TWO_FACTOR:       return "no supported two-factor method";
     case MUSE_AUTHERR_SEND_FAILED:      return "could not send the code";
-    case MUSE_AUTHERR_PASSWORD_ONLY:    return "this account needs password login (not supported)";
+    case MUSE_AUTHERR_PASSWORD_ONLY:    return "this account needs a password, but the server offered no password step";
+    case MUSE_AUTHERR_INVALID_PASSWORD: return "wrong password";
+    case MUSE_AUTHERR_ENCRYPTION:       return "password encryption unavailable, start again";
     case MUSE_AUTHERR_REGION:           return "not available in this region";
     case MUSE_AUTHERR_NO_ACCOUNT:       return "no Muse account: sign up in the official app";
     case MUSE_AUTHERR_UNSUPPORTED_STEP: return "login needs a step only the official app supports";
@@ -620,6 +632,51 @@ static int step_consent(muse_auth *a, const muse_auth_ui *ui,
     return rc;
 }
 
+/* password_encryption {key_id, public_key} from the start response
+ * (AuthPasswordEncryptionKey). The key is 64 hex digits or base64 of 32
+ * bytes; key_id must fit in a byte. Anything else leaves no key, and a
+ * later password step fails with MUSE_AUTHERR_ENCRYPTION. */
+static void read_pw_key(muse_auth *a, const muse_json_val *root)
+{
+    muse_json_val pe, v;
+    unsigned long id;
+    char tmp[128];
+    long n;
+    size_t s, e;
+
+    a->have_pw_key = 0;
+    if (muse_json_get_in(root, "password_encryption", &pe) != 0 ||
+        pe.type != MUSE_JSON_OBJECT)
+        return;
+    if (muse_json_get_in(&pe, "key_id", &v) != 0 ||
+        muse_json_ulong(&v, &id) != 0 || id > 255)
+        return;
+    if (muse_json_get_in(&pe, "public_key", &v) != 0 ||
+        v.type != MUSE_JSON_STRING)
+        return;
+    n = muse_json_str(&v, tmp, sizeof tmp);
+    if (n <= 0 || (size_t)n >= sizeof tmp)
+        return;
+    for (s = 0; s < (size_t)n && (tmp[s] == ' ' || tmp[s] == '\t' ||
+                                  tmp[s] == '\r' || tmp[s] == '\n'); s++)
+        ;
+    for (e = (size_t)n; e > s && (tmp[e - 1] == ' ' || tmp[e - 1] == '\t' ||
+                                  tmp[e - 1] == '\r' || tmp[e - 1] == '\n'); e--)
+        ;
+    if (e - s == 64)
+        n = mu_hex_decode(tmp + s, 64, a->pw_key, sizeof a->pw_key);
+    else
+        n = mu_base64_decode(tmp + s, e - s, a->pw_key, sizeof a->pw_key);
+    if (n != 32) {
+        mu_wipe(a->pw_key, sizeof a->pw_key);
+        alog(a, MUSE_LOG_WARN, "auth: unusable password encryption key", NULL,
+             -1);
+        return;
+    }
+    a->pw_key_id = (unsigned)id;
+    a->have_pw_key = 1;
+}
+
 static int step_start(muse_auth *a, muse_http_response *rs)
 {
     muse_json_val root;
@@ -637,10 +694,18 @@ static int step_start(muse_auth *a, muse_http_response *rs)
         alog(a, MUSE_LOG_WARN, "auth: start returned no token", NULL, -1);
         return MUSE_EPROTO;
     }
+    read_pw_key(a, &root);
     return MUSE_OK;
 }
 
-/* send_otp; *auth_state receives the raw JSON value to echo back. */
+static void adopt_state(muse_auth *a, const muse_http_response *rs,
+                        const char *key, char **state);
+
+/* step_send_otp result: continue with confirm_password instead. */
+#define ROUTE_PASSWORD 1
+
+/* send_otp; *auth_state receives the raw JSON value to echo back. Returns
+ * MUSE_OK (code sent), ROUTE_PASSWORD or an error. */
 static int step_send_otp(muse_auth *a, const char *contact,
                          const char *prev_state, muse_http_response *rs,
                          char **auth_state)
@@ -661,6 +726,20 @@ static int step_send_otp(muse_auth *a, const char *contact,
     rc = api_post(a, "/hatch/auth/send_otp", &b, a->flow_token, TMO_AUTH, rs,
                   &root);
     mu_buf_wipe_free(&b);
+    if (rc == MUSE_EAUTH && a->err == MUSE_AUTHERR_PASSWORD_ONLY) {
+        /* AuthError.passwordLoginContinuation: the problem carries the
+         * auth_state to continue with at confirm_password */
+        adopt_state(a, rs, "auth_state", auth_state);
+        adopt_state(a, rs, "authState", auth_state);
+        if (!*auth_state) {
+            alog(a, MUSE_LOG_WARN,
+                 "auth: password required but no auth_state to continue", NULL,
+                 -1);
+            return rc;
+        }
+        clear_err(a);
+        return ROUTE_PASSWORD;
+    }
     if (rc != MUSE_OK)
         return rc;
     if (get_bool(&root, "signs_up_on_web", 0) || str_is(&root, "flow", "register")) {
@@ -669,8 +748,12 @@ static int step_send_otp(muse_auth *a, const char *contact,
         return fail(a, MUSE_AUTHERR_NO_ACCOUNT);
     }
     if (!get_bool(&root, "code_sent", 1)) {
-        if (get_bool(&root, "password_login_available", 0))
+        if (get_bool(&root, "password_login_available", 0)) {
+            *auth_state = dup_raw(a, &root, "auth_state");
+            if (*auth_state)
+                return ROUTE_PASSWORD;
             return fail(a, MUSE_AUTHERR_PASSWORD_ONLY);
+        }
         return fail(a, MUSE_AUTHERR_SEND_FAILED);
     }
     *auth_state = dup_raw(a, &root, "auth_state");
@@ -730,6 +813,140 @@ static int step_confirm_otp(muse_auth *a, const muse_auth_ui *ui,
             notice(ui, MUSE_NOTICE_INFO, "That code didn't work. Try again.");
     }
     mu_wipe(code, sizeof code);
+    return rc;
+}
+
+/* ---- password ------------------------------------------------------------ */
+
+#define PWD_VERSION      "5" /* PasswordEncryptor.passwordEncryptionVersion */
+#define PWD_ENV_VERSION  1   /* PasswordEncryptor.envelopeVersion */
+
+/* PasswordEncryptor.envelope:
+ *   "#PWD_BROWSER:5:<unix seconds>:" base64(
+ *       0x01 || key_id || len16le(sealed) || sealed || gcm_tag || gcm_ct)
+ * sealed = crypto_box_seal(aes_key, server_pk) and gcm = AES-256-GCM
+ * (aes_key, 12 zero bytes nonce, aad = the timestamp string, password). */
+static int password_envelope(muse_auth *a, const char *pw, size_t pwlen,
+                             mu_buf *out)
+{
+    mu_u8 rnd[64], iv[12], tag[16];
+    mu_u8 *bin;
+    mu_gcm g;
+    mu_buf ts;
+    size_t blen = 4 + 32 + MU_SEAL_OVERHEAD + 16 + pwlen;
+    int rc = MUSE_OK;
+
+    if (pwlen > 4096)
+        return MUSE_EARG;
+    mu_buf_init(&ts, &a->al);
+    mu_buf_put_ulong(&ts, a->cfg.unix_time(a->cfg.platform.user));
+    mu_buf_putc(&ts, 0);
+    bin = (mu_u8 *)mu_malloc(&a->al, blen);
+    if (ts.err || !bin) {
+        rc = MUSE_ENOMEM;
+        goto out;
+    }
+    /* rnd[0..31]: AES key, rnd[32..63]: ephemeral X25519 secret */
+    if (a->cfg.platform.random(a->cfg.platform.user, rnd, sizeof rnd) != 0) {
+        rc = MUSE_ERANDOM;
+        goto out;
+    }
+    bin[0] = PWD_ENV_VERSION;
+    bin[1] = (mu_u8)a->pw_key_id;
+    bin[2] = (mu_u8)((32 + MU_SEAL_OVERHEAD) & 255);
+    bin[3] = (mu_u8)((32 + MU_SEAL_OVERHEAD) >> 8);
+    if (mu_box_seal(bin + 4, rnd, 32, a->pw_key, rnd + 32) != 0) {
+        alog(a, MUSE_LOG_WARN, "auth: degenerate password encryption key",
+             NULL, -1);
+        rc = fail(a, MUSE_AUTHERR_ENCRYPTION);
+        goto out;
+    }
+    memset(iv, 0, sizeof iv);
+    mu_gcm_init(&g, rnd);
+    mu_gcm_encrypt(&g, iv, ts.p, ts.len - 1, (const mu_u8 *)pw, pwlen,
+                   bin + 4 + 32 + MU_SEAL_OVERHEAD + 16, tag);
+    memcpy(bin + 4 + 32 + MU_SEAL_OVERHEAD, tag, 16);
+
+    mu_buf_puts(out, "#PWD_BROWSER:" PWD_VERSION ":");
+    mu_buf_puts(out, (const char *)ts.p);
+    mu_buf_putc(out, ':');
+    mu_buf_put_base64(out, bin, blen);
+    mu_buf_putc(out, 0);
+    if (out->err)
+        rc = MUSE_ENOMEM;
+out:
+    mu_wipe(rnd, sizeof rnd);
+    mu_wipe(&g, sizeof g);
+    mu_wipe(tag, sizeof tag);
+    if (bin) {
+        mu_wipe(bin, blen);
+        mu_free(&a->al, bin);
+    }
+    mu_buf_free(&ts);
+    return rc;
+}
+
+/* Read the password as typed: only a line ending is cut off. */
+static int ask_password(const muse_auth_ui *ui, char *buf, size_t cap)
+{
+    memset(buf, 0, cap);
+    if (ui->prompt(ui->user, MUSE_PROMPT_PASSWORD, NULL, buf, cap) != 0) {
+        mu_wipe(buf, cap);
+        return MUSE_ECANCELLED;
+    }
+    buf[cap - 1] = '\0';
+    buf[strcspn(buf, "\r\n")] = '\0';
+    return buf[0] ? MUSE_OK : MUSE_ECANCELLED;
+}
+
+static int step_confirm_password(muse_auth *a, const muse_auth_ui *ui,
+                                 char **auth_state, muse_http_response *rs)
+{
+    char pw[INPUT_CAP];
+    int tries, rc = MUSE_EAUTH;
+
+    if (!a->cfg.unix_time) {
+        alog(a, MUSE_LOG_WARN, "auth: password login needs unix_time", NULL,
+             -1);
+        return MUSE_EUNSUPPORTED;
+    }
+    if (!a->have_pw_key) {
+        alog(a, MUSE_LOG_WARN, "auth: start returned no password key", NULL,
+             -1);
+        return fail(a, MUSE_AUTHERR_ENCRYPTION);
+    }
+    for (tries = 0; tries < CODE_ATTEMPTS; tries++) {
+        muse_json_val root;
+        mu_buf b, env;
+        rc = ask_password(ui, pw, sizeof pw);
+        if (rc != MUSE_OK)
+            break;
+        mu_buf_init(&env, &a->al);
+        rc = password_envelope(a, pw, strlen(pw), &env);
+        mu_wipe(pw, sizeof pw);
+        if (rc != MUSE_OK) {
+            mu_buf_wipe_free(&env);
+            break;
+        }
+        body_start(&b, a);
+        jraw(&b, "auth_state", *auth_state);
+        jstr(&b, "password", (const char *)env.p);
+        mu_buf_wipe_free(&env);
+        jraw(&b, "supports_account_selection", "true");
+        jraw(&b, "supports_muse_link_transparency", "false");
+        jraw(&b, "supports_reactivation", "false");
+        envelope(a, &b, ENV_WATERFALL | ENV_DEVICE);
+        rc = api_post(a, "/hatch/auth/confirm_password", &b, a->flow_token,
+                      TMO_AUTH, rs, &root);
+        mu_buf_wipe_free(&b);
+        if (rc != MUSE_EAUTH || a->err != MUSE_AUTHERR_INVALID_PASSWORD)
+            break;
+        adopt_state(a, rs, "auth_state", auth_state);
+        adopt_state(a, rs, "authState", auth_state);
+        if (tries + 1 < CODE_ATTEMPTS)
+            notice(ui, MUSE_NOTICE_INFO, "That password didn't work. Try again.");
+    }
+    mu_wipe(pw, sizeof pw);
     return rc;
 }
 
@@ -1085,10 +1302,15 @@ int muse_auth_login(muse_auth *a, const muse_auth_ui *ui, muse_tokens *out)
         goto out;
     rc = step_send_otp(a, contact, NULL, &rs, &auth_state);
     mu_wipe(contact, sizeof contact);
+    if (rc == ROUTE_PASSWORD) {
+        alog(a, MUSE_LOG_INFO, "auth: route password", NULL, -1);
+        notice(ui, MUSE_NOTICE_INFO, "This account signs in with a password.");
+        rc = step_confirm_password(a, ui, &auth_state, &rs);
+    } else if (rc == MUSE_OK) {
+        notice(ui, MUSE_NOTICE_INFO, "A login code was sent.");
+        rc = step_confirm_otp(a, ui, &auth_state, &rs);
+    }
     if (rc != MUSE_OK)
-        goto out;
-    notice(ui, MUSE_NOTICE_INFO, "A login code was sent.");
-    if ((rc = step_confirm_otp(a, ui, &auth_state, &rs)) != MUSE_OK)
         goto out;
     rc = login_loop(a, ui, &rs, out);
 out:

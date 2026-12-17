@@ -1,14 +1,18 @@
 /*
- * muse_auth.h - native Meta login (email/phone one-time code) and VM
- * lookup for libmuse. C89, no I/O of its own.
+ * muse_auth.h - native Meta login (email/phone one-time code or password)
+ * and VM lookup for libmuse. C89, no I/O of its own.
  *
  * Flow (what the Muse macOS app does natively, minus the parts that need a
  * browser or platform authenticator; see docs/AUTH.md):
  *
  *   /hatch/consent [-> /hatch/consent_record]  cookie consent, datr
- *   /hatch/auth/start                          flow bearer token
+ *   /hatch/auth/start                          flow bearer token and the
+ *                                              password encryption key
  *   /hatch/auth/send_otp                       code goes to email/phone
- *   /hatch/auth/confirm_otp                    -> login response, which may
+ *   /hatch/auth/confirm_otp                    -> login response, or, when
+ *                                              the account needs a password:
+ *   /hatch/auth/confirm_password               encrypted password ->
+ *                                              login response; either may
  *       route to two-factor (SMS/TOTP/recovery codes), account selection
  *       or a web checkpoint before it yields tokens
  *   [https://api.meta.ai/proton/login]         FRL -> ABRA token exchange
@@ -85,6 +89,10 @@ typedef struct muse_auth_config {
      * (stands in for the app's device id). Required for login. */
     const char *device_id;
     size_t max_body;        /* response body limit, 0: 1 MiB */
+    /* Wall clock: seconds since 1970-01-01 UTC, called with platform.user.
+     * Only needed for password login (the encrypted password carries a
+     * timestamp); without it password login fails with MUSE_EUNSUPPORTED. */
+    unsigned long (*unix_time)(void *user);
 } muse_auth_config;
 
 void muse_auth_config_init(muse_auth_config *cfg);
@@ -100,6 +108,10 @@ void muse_auth_free(muse_auth *a);
 #define MUSE_PROMPT_CONTACT  0 /* email address or phone number */
 #define MUSE_PROMPT_OTP      1 /* one-time login code */
 #define MUSE_PROMPT_2FA_CODE 2 /* two-factor code; hint: method label */
+#define MUSE_PROMPT_PASSWORD 3 /* account password: read it without echo
+                                  and never store or log it. The answer is
+                                  used as typed (only a trailing newline is
+                                  dropped). */
 
 #define MUSE_CHOICE_COOKIES    0 /* [essential only, all]; NULL choose():
                                     essential only */
@@ -146,7 +158,9 @@ void muse_tokens_free(muse_auth *a, muse_tokens *t);
                                             in a browser, then log in again */
 #define MUSE_AUTHERR_TWO_FACTOR       5  /* only unsupported 2FA methods */
 #define MUSE_AUTHERR_SEND_FAILED      6  /* code could not be sent */
-#define MUSE_AUTHERR_PASSWORD_ONLY    7  /* account needs password login */
+#define MUSE_AUTHERR_PASSWORD_ONLY    7  /* account needs a password, but
+                                            the server did not continue
+                                            into password login */
 #define MUSE_AUTHERR_REGION           8
 #define MUSE_AUTHERR_NO_ACCOUNT       9  /* sign up in the official app */
 #define MUSE_AUTHERR_UNSUPPORTED_STEP 10 /* birthday, name, reactivation,
@@ -157,6 +171,10 @@ void muse_tokens_free(muse_auth *a, muse_tokens *t);
 #define MUSE_AUTHERR_INVALID_REQUEST  12
 #define MUSE_AUTHERR_NO_VM            13 /* account has no VM yet */
 #define MUSE_AUTHERR_OTHER            14
+#define MUSE_AUTHERR_INVALID_PASSWORD 15 /* wrong password (already retried) */
+#define MUSE_AUTHERR_ENCRYPTION       16 /* no usable password encryption
+                                            key, or the server could not
+                                            decrypt the password */
 
 int muse_auth_error(const muse_auth *a);
 const char *muse_auth_error_name(int category);

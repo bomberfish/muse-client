@@ -191,6 +191,66 @@ void mu_buf_put_base64(mu_buf *b, const mu_u8 *d, size_t n)
     }
 }
 
+static int b64val(int c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+long mu_base64_decode(const char *s, size_t n, mu_u8 *out, size_t cap)
+{
+    mu_u32 acc = 0;
+    size_t i, len = 0, pad = 0;
+    int bits = 0;
+
+    while (n && s[n - 1] == '=' && pad < 2) {
+        n--;
+        pad++;
+    }
+    if (n % 4 == 1 || (pad && (n + pad) % 4 != 0))
+        return -1;
+    for (i = 0; i < n; i++) {
+        int v = b64val((unsigned char)s[i]);
+        if (v < 0)
+            return -1;
+        acc = ((acc << 6) | (mu_u32)v) & 0xffffffUL;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (len >= cap)
+                return -1;
+            out[len++] = (mu_u8)((acc >> bits) & 255);
+        }
+    }
+    return (long)len;
+}
+
+static int hexval(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+long mu_hex_decode(const char *s, size_t n, mu_u8 *out, size_t cap)
+{
+    size_t i;
+    if (n % 2 || n / 2 > cap)
+        return -1;
+    for (i = 0; i < n; i += 2) {
+        int h = hexval((unsigned char)s[i]), l = hexval((unsigned char)s[i + 1]);
+        if (h < 0 || l < 0)
+            return -1;
+        out[i / 2] = (mu_u8)(h * 16 + l);
+    }
+    return (long)(n / 2);
+}
+
 void mu_buf_put_hex(mu_buf *b, const mu_u8 *d, size_t n)
 {
     size_t i;
