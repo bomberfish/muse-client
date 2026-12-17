@@ -1,0 +1,29 @@
+BearSSL 0.6, vendored for backends/bearssl
+==========================================
+
+Upstream:  https://bearssl.org/  (Thomas Pornin)
+Source:    https://bearssl.org/bearssl-0.6.tar.gz  (released 2018-08-14)
+SHA-256:   6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
+Licence:   MIT, see LICENSE.txt in this directory (unchanged)
+
+Upstream publishes no hash or signature for the tarball. It was checked
+instead against the official git repository
+(https://www.bearssl.org/git/BearSSL): the unpacked tarball is identical
+to tag v0.6, commit 8ef7680081c61b486622f2d983c0d3d21e83caad, except for
+the repository's .gitignore, which the tarball does not contain.
+
+Local changes: none to any source, header, build or licence file.
+Removed from the tarball contents:
+  T0Comp.exe   prebuilt .NET binary of the T0 compiler. It is only
+               needed to regenerate the *.c files from the *.t0 sources
+               (those generated files ship in src/ already); the C# source
+               is in T0/ and mk/mkT0.sh rebuilds it with mono.
+
+Build: "make bearssl" in the muse-client root runs this directory's own
+Makefile ("make lib") with the caller's CC and AR, producing
+build/libbearssl.a. BearSSL needs C99 (stdint.h, inline functions), so it
+is built with its own flags (-W -Wall), not the core's -std=c89 -pedantic.
+
+To update: replace this directory with a newer release, keep LICENSE.txt,
+update the version, URL, hash and commit above, and re-run
+"make bearssl-check".
