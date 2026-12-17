@@ -179,11 +179,15 @@ src/core/                  the library (C89, no I/O)
   mu_json mu_util          JSON, buffers, encoders
 backends/posix/            optional: sockets + mbedTLS, urandom, clock
 backends/win32/            optional: Winsock2 + Schannel, BCrypt, QPC
+backends/bearssl/          optional: TLS 1.2 over your transport, no malloc
+backends/wasm/             optional: browser (Emscripten + libcurl.js)
+third_party/bearssl/       vendored BearSSL 0.6 (MIT), for backends/bearssl
 examples/cli/              muse-cli
 tests/                     vectors (Node crypto, protoc) + mock gateway
 tests/cli/                 mock login/TTS server, mock gateway server,
                            voice end-to-end script
 tests/win32/               Win32 backend tests (run under Wine)
+tests/bearssl/             BearSSL backend tests (offline + local TLS)
 ```
 
 **Event-driven core.** The client is a state machine:
@@ -264,7 +268,8 @@ What you need to provide on a new platform:
 2. **TLS to the ingress**, or a platform WebSocket. The core contains
    no TLS, because doing TLS well is a large job and the right choice
    differs per platform. Options:
-   - mbedTLS (the POSIX backend), BearSSL or wolfSSL on small systems;
+   - mbedTLS (the POSIX backend), BearSSL (`backends/bearssl`, over
+     your own TCP) or wolfSSL on small systems;
    - the OS's own TLS stack (Schannel in the Win32 backend);
    - a TLS-terminating proxy on the local network.
 
@@ -503,8 +508,38 @@ WebSocket upgrade to the gateway. Tradeoffs:
 - `tests/wasm/run.sh` (`make wasm-check`): the WASM backend and the demo
   page in headless Chrome (see [Backends](#backends)).
 
-## License / provenance
+## Licence / provenance
+
+muse-client is released under the MIT licence; see [LICENCE](LICENCE).
+Copyright (c) 2026 bomberfish.
 
 This is an independent clean-room client written from observing the
 app's behaviour and its shipped web bundle. No code from the app is
 included.
+
+**Bundled third-party code.** One component is bundled, and it keeps
+its own licence and notices:
+
+| component | where | licence | notice |
+|---|---|---|---|
+| BearSSL 0.6 (Thomas Pornin) | `third_party/bearssl/` (vendored, unmodified; used only by `backends/bearssl` and its tests) | MIT | `third_party/bearssl/LICENSE.txt`; source, hash and git tag in `third_party/bearssl/README.muse` |
+
+The core library (`src/`, `include/`) uses no third-party code. Its
+crypto (SHA-256/SHA-1, HMAC/HKDF, AES-GCM, X25519, BLAKE2b, Poly1305,
+sealed boxes) is written in-tree. The test vectors in `tests/` are data
+generated with Node's crypto module, libsodium and `protoc`, not copied
+code. The BearSSL tests use the upstream sample certificates and keys
+from `third_party/bearssl/samples/`, which are under BearSSL's licence.
+
+**Optional dependencies, not bundled.** You install these yourself; they
+are linked or loaded only by the backend that names them:
+
+| component | used by | licence |
+|---|---|---|
+| mbedTLS 4.x | `backends/posix`, `muse-cli` (linked) | Apache-2.0 (the source files also offer GPL-2.0-or-later) |
+| [libcurl.js](https://github.com/ading2210/libcurl.js/) | `backends/wasm`, copied by you into `examples/wasm/vendor/` | LGPL-3.0-or-later |
+| [wisp-js](https://github.com/MercuryWorkshop/wisp-js) | the Wisp proxy you run for the WASM backend, and its tests | AGPL-3.0 |
+| Windows system libraries (Winsock2, Schannel, CryptoAPI) | `backends/win32` | part of Windows |
+
+If you ship a binary that includes one of these, follow that component's
+licence as well as this one.
