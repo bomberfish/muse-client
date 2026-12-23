@@ -75,11 +75,16 @@ long muse_dictation_start(muse_client *c, unsigned long sample_rate_hz,
 
 /* Send n mono samples (encoded as signed 16-bit little endian on the
  * wire). May be called from callbacks. After on_done it fails with
- * MUSE_EARG. */
+ * MUSE_EARG.
+ * Audio written before the server has opened the stream (2xx response
+ * head) is buffered and sent when it opens, as the web client does. If
+ * there is no answer after 5 s, or once 11 s of audio are buffered, it is
+ * sent anyway. Nothing is uploaded to a server that refused the turn. */
 int muse_dictation_write(muse_client *c, long stream, const short *samples,
                          size_t n);
 
-/* End of audio: sends the empty end-of-body chunk. The transcript follows.
+/* End of audio: sends the empty end-of-body chunk (after any buffered
+ * audio). The transcript follows. Later writes fail with MUSE_ESTATE.
  * muse_stream_cancel() aborts the turn (on_done gets MUSE_ECANCELLED). */
 int muse_dictation_finish(muse_client *c, long stream);
 

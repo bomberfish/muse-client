@@ -30,6 +30,10 @@ typedef struct mu_stream {
     int has_deadline;
     unsigned long t0;
     long timeout_ms;
+    /* one-shot internal timer (mu_stream_wake); NULL when not armed */
+    void (*wake)(struct mu_stream *s);
+    unsigned long wake_t0;
+    long wake_ms;
     muse_stream_handlers h;
     void *user;
     void *aux; /* internal helper context, freed with the stream */
@@ -107,6 +111,10 @@ void mu_stream_abort(muse_client *c, mu_stream *s, int err);
 mu_stream *mu_find_stream(muse_client *c, long id);
 /* (Re)arm the inactivity deadline of s: ms from now (needs a clock). */
 void mu_stream_deadline(muse_client *c, mu_stream *s, long ms);
+/* Call fn(s) once from the timer code, ms from now, unless s is done by
+ * then. Returns 0, or -1 without a clock (the timer would never fire). */
+int mu_stream_wake(muse_client *c, mu_stream *s, long ms,
+                   void (*fn)(mu_stream *s));
 
 
 

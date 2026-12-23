@@ -311,6 +311,17 @@ void mu_stream_deadline(muse_client *c, mu_stream *s, long ms)
     s->t0 = now_ms(c);
 }
 
+int mu_stream_wake(muse_client *c, mu_stream *s, long ms,
+                   void (*fn)(mu_stream *s))
+{
+    if (!have_clock(c))
+        return -1;
+    s->wake = fn;
+    s->wake_ms = ms;
+    s->wake_t0 = now_ms(c);
+    return 0;
+}
+
 /* Finish a stream: deliver the buffered error body, then on_done. */
 static void finish(muse_client *c, mu_stream *s, int err)
 {
@@ -1600,9 +1611,12 @@ static long next_timer(muse_client *c)
         else
             CONSIDER(c->cfg.heartbeat_ms - since(c, c->t_hb));
     }
-    for (s = c->streams; s; s = s->next)
+    for (s = c->streams; s; s = s->next) {
         if (!s->done && s->has_deadline)
             CONSIDER(s->timeout_ms - since(c, s->t0));
+        if (!s->done && s->wake)
+            CONSIDER(s->wake_ms - since(c, s->wake_t0));
+    }
 #undef CONSIDER
     return best;
 }
@@ -1638,6 +1652,12 @@ static void tick(muse_client *c)
         if (!s->done && s->has_deadline &&
             since(c, s->t0) >= s->timeout_ms)
             mu_stream_abort(c, s, MUSE_ETIMEOUT);
+    for (s = c->streams; s && c->gen == g; s = s->next)
+        if (!s->done && s->wake && since(c, s->wake_t0) >= s->wake_ms) {
+            void (*fn)(mu_stream *) = s->wake;
+            s->wake = NULL;
+            fn(s);
+        }
 }
 
 int muse_tick(muse_client *c)

@@ -8,6 +8,10 @@
 #define DICT_OPEN_TIMEOUT_MS  30000L /* reference: 30 s to open */
 #define DICT_FINAL_TIMEOUT_MS 15000L /* reference waits 10 s; allow for
                                         slow links */
+#define DICT_HOLD_MS          5000L  /* longest wait for the response head
+                                        before audio is sent anyway */
+#define DICT_HOLD_SECS        11UL   /* reference pre-buffer: 11 s */
+#define DICT_PIECE            8192U  /* 4096 samples, the reference frame */
 #define SPEAK_IDLE_TIMEOUT_MS 30000L /* reference responseIdleTimeoutMs */
 #define ERR_BODY_MAX          65536UL
 
@@ -112,6 +116,11 @@ typedef struct {
     muse_dictation_handlers h;
     void *user;
     int got_final, finished;
+    /* Audio waits in pend until the server has opened the stream (2xx
+     * response head), as in the web client. */
+    int open, refused, want_end;
+    size_t hold_max;
+    mu_buf pend;
     verr e;
 } dict_ctx;
 
@@ -122,6 +131,52 @@ static void dict_rearm(mu_stream *s)
 {
     if (((dict_ctx *)s->aux)->finished && !s->done)
         mu_stream_deadline(s->c, s, DICT_FINAL_TIMEOUT_MS);
+}
+
+/* Send the pending audio and, if asked for, the end of the body. Reaping
+ * is held off so that s stays valid when the connection fails here. */
+static int dict_flush(mu_stream *s)
+{
+    muse_client *c = s->c;
+    dict_ctx *x = (dict_ctx *)s->aux;
+    size_t off = 0, k;
+    int rc = MUSE_OK;
+
+    c->depth++;
+    while (off < x->pend.len) {
+        k = x->pend.len - off > DICT_PIECE ? DICT_PIECE : x->pend.len - off;
+        rc = muse_stream_write(c, s->id, x->pend.p + off, k, 0);
+        if (rc != MUSE_OK)
+            break;
+        off += k;
+    }
+    if (rc == MUSE_OK) {
+        x->pend.len = 0;
+        if (x->want_end && !x->finished) {
+            /* an empty chunk with end_body, as the reference client sends */
+            rc = muse_stream_write(c, s->id, NULL, 0, 1);
+            if (rc == MUSE_OK) {
+                x->finished = 1;
+                dict_rearm(s);
+            }
+        }
+    }
+    c->depth--;
+    mu_reap(c);
+    return rc;
+}
+
+/* No response head in time. The server may be waiting for audio before it
+ * answers, so stop holding it back. */
+static void dict_hold_over(mu_stream *s)
+{
+    dict_ctx *x = (dict_ctx *)s->aux;
+    if (x->open || x->refused)
+        return;
+    mu_log(s->c, MUSE_LOG_INFO,
+           "dictation: no response head yet, sending audio anyway");
+    x->open = 1;
+    (void)dict_flush(s);
 }
 
 /* NUL-terminated copy of a JSON string field; NULL if absent. */
@@ -198,11 +253,20 @@ static void dict_record(void *user, long id, const char *json, size_t n,
 static void dict_response(void *user, long id, int status,
                           const muse_header *hv, size_t nh)
 {
+    mu_stream *s = (mu_stream *)user;
+    dict_ctx *x = (dict_ctx *)s->aux;
     (void)id;
-    (void)status;
     (void)hv;
     (void)nh;
-    dict_rearm((mu_stream *)user);
+    dict_rearm(s);
+    s->wake = NULL;
+    if (status < 200 || status >= 300) {
+        x->refused = 1; /* the error body follows; keep the audio here */
+        x->pend.len = 0;
+        return;
+    }
+    x->open = 1;
+    (void)dict_flush(s);
 }
 
 static void dict_body(void *user, long id, const unsigned char *d, size_t n)
@@ -219,6 +283,7 @@ static void dict_done(void *user, long id, int err)
     mu_stream *s = (mu_stream *)user;
     dict_ctx *x = (dict_ctx *)s->aux;
     (void)id;
+    mu_buf_wipe_free(&x->pend);
     x->e.status = s->status;
     take_reset(s, &x->e);
     if (err == MUSE_OK && !x->got_final) {
@@ -254,6 +319,8 @@ long muse_dictation_start(muse_client *c, unsigned long rate,
     memset(x, 0, sizeof *x);
     x->h = *h;
     x->user = user;
+    x->hold_max = (size_t)(rate * 2 * DICT_HOLD_SECS);
+    mu_buf_init(&x->pend, &c->alloc);
 
     mu_buf_init(&p, &c->alloc);
     mu_buf_puts(&p, "/api/voice/dictation?sample_rate_hz=");
@@ -286,6 +353,7 @@ long muse_dictation_start(muse_client *c, unsigned long rate,
     }
     s->user = s;
     s->aux = x;
+    (void)mu_stream_wake(c, s, DICT_HOLD_MS, dict_hold_over);
     return id;
 }
 
@@ -300,24 +368,36 @@ static mu_stream *dict_stream(muse_client *c, long id)
 int muse_dictation_write(muse_client *c, long stream, const short *samples,
                          size_t n)
 {
-    unsigned char buf[4096];
+    mu_stream *s;
+    dict_ctx *x;
+    unsigned char b[2];
     size_t i, k;
     int rc;
 
-    if (!c || (n && !samples) || !dict_stream(c, stream))
+    if (!c || (n && !samples) || !(s = dict_stream(c, stream)))
         return MUSE_EARG;
-    while (n) {
-        k = n > sizeof buf / 2 ? sizeof buf / 2 : n;
+    x = (dict_ctx *)s->aux;
+    if (x->want_end)
+        return MUSE_ESTATE;
+    while (n && !x->refused) {
+        k = n > DICT_PIECE / 2 ? DICT_PIECE / 2 : n;
         for (i = 0; i < k; i++) {
             unsigned v = (unsigned)samples[i] & 0xffffU;
-            buf[2 * i] = (unsigned char)(v & 0xff);
-            buf[2 * i + 1] = (unsigned char)(v >> 8);
+            b[0] = (unsigned char)(v & 0xff);
+            b[1] = (unsigned char)(v >> 8);
+            mu_buf_put(&x->pend, b, 2);
         }
-        rc = muse_stream_write(c, stream, buf, 2 * k, 0);
-        if (rc != MUSE_OK)
-            return rc;
+        if (x->pend.err) {
+            mu_stream_abort(c, s, MUSE_ENOMEM);
+            mu_reap(c);
+            return MUSE_ENOMEM;
+        }
         samples += k;
         n -= k;
+        if (!x->open && x->pend.len >= x->hold_max)
+            x->open = 1; /* the reference pre-buffer is full */
+        if (x->open && (rc = dict_flush(s)) != MUSE_OK)
+            return rc;
     }
     return MUSE_OK;
 }
@@ -325,16 +405,19 @@ int muse_dictation_write(muse_client *c, long stream, const short *samples,
 int muse_dictation_finish(muse_client *c, long stream)
 {
     mu_stream *s;
-    int rc;
+    dict_ctx *x;
     if (!c || !(s = dict_stream(c, stream)))
         return MUSE_EARG;
-    /* an empty chunk with end_body, as the reference client sends */
-    rc = muse_stream_write(c, stream, NULL, 0, 1);
-    if (rc == MUSE_OK) {
-        ((dict_ctx *)s->aux)->finished = 1;
-        dict_rearm(s);
-    }
-    return rc;
+    x = (dict_ctx *)s->aux;
+    if (x->want_end)
+        return MUSE_ESTATE;
+    x->want_end = 1;
+    if (x->refused)
+        return MUSE_OK; /* on_done follows with the server's error */
+    if (!x->open && s->wake)
+        return MUSE_OK; /* sent once the stream opens, or by the timer */
+    x->open = 1;
+    return dict_flush(s);
 }
 
 /* ---- speak -------------------------------------------------------------------- */

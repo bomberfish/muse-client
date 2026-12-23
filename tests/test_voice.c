@@ -65,6 +65,8 @@ static int g_mode;
 #define M_DICT_NOFINAL  4 /* body ends without final */
 #define M_DICT_RESET    5
 #define M_DICT_SILENT   6 /* head, then nothing */
+#define M_DICT_LATE     7 /* no head until the test sends it */
+#define M_DICT_500      8 /* the live failure: 500 + error envelope */
 #define M_SPEAK_OK      10
 #define M_SPEAK_JSON    11 /* 200 application/json error envelope */
 #define M_SPEAK_DISABLED 12 /* 403 {"error":{"code":"tts_unavailable"}} */
@@ -81,7 +83,12 @@ static void server(mock_gw *m, mock_req *r, int ev)
                 mock_response(m, r->stream, 404, b, sizeof b - 1, 1);
             } else if (g_mode == M_DICT_RESET) {
                 mock_reset(m, r->stream, 2);
-            } else {
+            } else if (g_mode == M_DICT_500) {
+                static const char b[] = "{\"ok\":false,\"error\":{\"code\":"
+                    "\"internal_error\",\"message\":\"streaming asr upstream"
+                    " closed the session\"}}";
+                mock_response(m, r->stream, 500, b, sizeof b - 1, 1);
+            } else if (g_mode != M_DICT_LATE) {
                 static const char s[] = "{\"type\":\"session\",\"session_id\":"
                     "\"ds1\",\"request_id\":\"rq1\"}\n";
                 mock_response_ct(m, r->stream, 200, "application/x-ndjson",
@@ -283,7 +290,7 @@ static void test_dictation(void)
     T("pcm s16le body", r && r->body.len == 6000 && r->body.p[0] == 0x00 &&
       r->body.p[1] == 0x83 && r->body.p[2] == 0x00 && r->body.p[3] == 0x80 &&
       r->body.p[5999] == (((2999L * 21 - 32000L) >> 8) & 0xff));
-    T("upload chunks", r && r->n_chunks >= 3); /* 4096-byte pieces */
+    T("upload chunks", r && r->n_chunks == 2); /* audio, end */
     T("empty end chunk", r && r->ended && r->last_chunk_len == 0);
     T("closed after final", r && r->reset && r->reset_code == MU_RESET_CANCELLED);
     T("write after done", muse_dictation_write(c, id, pcm, 1) == MUSE_EARG &&
@@ -365,6 +372,111 @@ static void test_dictation(void)
     T("cancel", muse_stream_cancel(c, id) == MUSE_OK && d.done == 1 &&
       d.err == MUSE_ECANCELLED);
     T("bad rate", muse_dictation_start(c, 100, NULL, NULL) == MUSE_EARG);
+    muse_client_free(c);
+    mock_free(&m);
+}
+
+/* Audio is held until the response head arrives. */
+static void test_dictation_hold(void)
+{
+    static const char f[] = "{\"type\":\"final\",\"text\":\"late\"}\n";
+    static short pcm[24000];
+    mock_gw m;
+    muse_client *c;
+    dsink d;
+    mock_req *r;
+    size_t i;
+    long id;
+
+    for (i = 0; i < 24000; i++)
+        pcm[i] = (short)(i & 0x7fff);
+
+    /* a whole short utterance fits in before the server opens */
+    g_mode = M_DICT_LATE;
+    c = ready(&m);
+    id = dict(c, &d);
+    T("hold: write", muse_dictation_write(c, id, pcm, 6000) == MUSE_OK);
+    T("hold: finish", muse_dictation_finish(c, id) == MUSE_OK);
+    T("hold: write after finish", muse_dictation_write(c, id, pcm, 1) ==
+      MUSE_ESTATE && muse_dictation_finish(c, id) == MUSE_ESTATE);
+    wait_ms(c, 4000);
+    r = mock_find(&m, "/api/voice/dictation");
+    T("hold: nothing sent before the head", r && r->n_chunks == 0 && !r->ended);
+    mock_response_ct(&m, r->stream, 200, "application/x-ndjson", NULL, 0, 0);
+    pump(c, 2);
+    T("hold: all sent after the head", r->body.len == 12000 && r->ended &&
+      r->n_chunks == 3 && r->last_chunk_len == 0 && r->body.p[2] == 1 &&
+      r->body.p[3] == 0 && r->body.p[11998] == (5999 & 0xff));
+    mock_body(&m, r->stream, f, sizeof f - 1, 0);
+    pump(c, 2);
+    T("hold: transcript", d.done == 1 && d.err == MUSE_OK &&
+      strcmp(d.final, "late") == 0 && m.bad == 0);
+    muse_client_free(c);
+    mock_free(&m);
+
+    /* a server that only answers once it hears audio still works */
+    c = ready(&m);
+    id = dict(c, &d);
+    muse_dictation_write(c, id, pcm, 6000);
+    muse_dictation_finish(c, id);
+    wait_ms(c, 4000);
+    r = mock_find(&m, "/api/voice/dictation");
+    T("hold: still held", r && r->n_chunks == 0);
+    wait_ms(c, 2000);
+    T("hold: released after 5 s", r->body.len == 12000 && r->ended);
+    mock_response_ct(&m, r->stream, 200, "application/x-ndjson", f,
+                     sizeof f - 1, 0);
+    pump(c, 2);
+    T("hold: late head and final", d.done == 1 && d.err == MUSE_OK);
+    muse_client_free(c);
+    mock_free(&m);
+
+    /* full pre-buffer: 11 s of audio */
+    c = ready(&m);
+    id = dict(c, &d);
+    r = mock_find(&m, "/api/voice/dictation");
+    for (i = 0; i < 10; i++)
+        muse_dictation_write(c, id, pcm, 24000);
+    T("hold: 10 s held", r && r->n_chunks == 0);
+    muse_dictation_write(c, id, pcm, 24000);
+    T("hold: released at 11 s", r->body.len == 11UL * 48000);
+    muse_stream_cancel(c, id);
+    T("hold: cancel", d.done == 1 && d.err == MUSE_ECANCELLED);
+    muse_client_free(c);
+    mock_free(&m);
+
+    /* connection closed with audio pending */
+    c = ready(&m);
+    id = dict(c, &d);
+    muse_dictation_write(c, id, pcm, 6000);
+    muse_disconnect(c);
+    T("hold: disconnect", d.done == 1 && d.err == MUSE_ECLOSED);
+    muse_client_free(c);
+    mock_free(&m);
+
+    /* the send fails while flushing from the timer */
+    c = ready(&m);
+    id = dict(c, &d);
+    muse_dictation_write(c, id, pcm, 6000);
+    m.closed = 1;
+    g_now += 6000;
+    muse_tick(c);
+    T("hold: send failure", d.done == 1 && d.err == MUSE_ECLOSED);
+    muse_client_free(c);
+    mock_free(&m);
+
+    /* reported live failure: refused before opening, nothing uploaded */
+    g_mode = M_DICT_500;
+    c = ready(&m);
+    id = dict(c, &d);
+    muse_dictation_write(c, id, pcm, 6000);
+    muse_dictation_finish(c, id);
+    pump(c, 3);
+    r = mock_find(&m, "/api/voice/dictation");
+    T("500: reported verbatim", d.done == 1 && d.err == MUSE_EREMOTE &&
+      d.status == 500 && strcmp(d.code, "internal_error") == 0 &&
+      strcmp(d.msg, "streaming asr upstream closed the session") == 0);
+    T("500: no audio uploaded", r && r->body.len == 0);
     muse_client_free(c);
     mock_free(&m);
 }
@@ -684,6 +796,7 @@ static void test_audio(void)
 int main(void)
 {
     test_dictation();
+    test_dictation_hold();
     test_speak();
     test_misc();
     test_audio();
