@@ -20,7 +20,8 @@ engineered from the macOS app (see [docs/RECON.md](docs/RECON.md)).
   are handed to you; the library never stores them. See
   [docs/AUTH.md](docs/AUTH.md).
 - **Voice lite** (`include/muse/muse_voice.h`, `muse_audio.h`): server
-  speech recognition (`voice.dictation`), a chat turn flagged as
+  speech recognition (`voice.dictation`, or the Voyager service that the
+  official apps use for standard VMs, `muse_voyager.h`), a chat turn flagged as
   dictated, and speech synthesis to MP3 (`voice.speak`, or the HTTPS TTS
   endpoint via `muse_auth_tts`). There is no audio I/O and no MP3
   decoder in the core; WAV parsing and resampling to 24 kHz mono are
@@ -30,9 +31,10 @@ engineered from the macOS app (see [docs/RECON.md](docs/RECON.md)).
   run a whole voice turn from a WAV file or a microphone pipe.
 
 Status: login and chat have passed a live test. Voice works end to end
-against mock servers (`make check`, `tests/cli/voice_e2e.sh`); whether
-standard VMs serve `voice.dictation` and `voice.speak` still needs a live
-test (docs/VOICE.md, [B]).
+against mock servers (`make check`, `tests/cli/voice_e2e.sh`), but not live
+yet: the first live dictation failed with an HTTP 500 from the VM's speech
+service. docs/VOICE.md §2 has the analysis and §8 the live test that is
+still needed, also for the Voyager fallback and `voice.speak`.
 
 ## Build
 
@@ -41,7 +43,7 @@ make                 # libmuse.a (core only)
 make check           # unit tests + end-to-end tests against a mock gateway
 make cli MBEDTLS=/opt/homebrew/opt/mbedtls   # POSIX backend + muse-cli
 make mock-gw         # tests/cli/mock_gw_server (mock gateway on a TCP port)
-sh tests/cli/voice_e2e.sh   # muse-cli voice runs against the mocks (needs sox)
+sh tests/cli/voice_e2e.sh   # muse-cli voice runs against the mocks (needs python3)
 make win32 CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar \
      RANLIB=x86_64-w64-mingw32-ranlib   # Win32 backend + its test .exe
 make win32-check     # mingw x86_64 + i686 builds, tests under Wine
@@ -86,6 +88,9 @@ possible. The reply is written as MP3 to `-o FILE` (default `reply.mp3`;
 `-` for stdout, e.g. `| mpg123 -`); play it with `afplay`, `mpg123` or
 `ffplay`. Speech synthesis uses the VM first and falls back to the HTTPS
 TTS endpoint with the session's access token (`MUSE_TTS=auto|vm|https`).
+Speech recognition asks the VM first; if that fails, a standard VM's audio
+goes to Voyager, Meta's shared speech service, with the session's access
+token (`MUSE_DICTATION=auto|vm|voyager`; `vm` keeps the audio on the VM).
 `MUSE_VOICE_ID` overrides the VM's active voice, and
 `MUSE_OUTPUT_MODALITY` (default `voice`; empty to omit) is sent with the
 voice turn's message.
@@ -165,6 +170,7 @@ include/muse/muse.h        public API (documented in the header)
 include/muse/muse_json.h   public allocation-free JSON reader
 include/muse/muse_auth.h   native login, VM lookup, HTTPS TTS
 include/muse/muse_voice.h  dictation, speak, active voice
+include/muse/muse_voyager.h  dictation over the Voyager WebSocket
 include/muse/muse_audio.h  WAV parse/write, mono 16-bit, resampler
 src/core/                  the library (C89, no I/O)
   mu_sha256 mu_sha1 mu_aesgcm mu_x25519   crypto
@@ -175,6 +181,7 @@ src/core/                  the library (C89, no I/O)
   mu_client                connection state machine, streams, timers
   mu_chat                  JSON calls, chat helpers
   mu_voice mu_audio        voice lite; PCM helpers (integer only)
+  mu_voyager               Voyager speech recognition session
   mu_auth mu_http          native login, refresh, VM lookup; HTTP/1.1
   mu_json mu_util          JSON, buffers, encoders
 backends/posix/            optional: sockets + mbedTLS, urandom, clock
@@ -493,11 +500,14 @@ WebSocket upgrade to the gateway. Tradeoffs:
 - `test_voice`: dictation against the mock gateway. It covers the PCM
   s16le upload in chunks, the empty end-of-body chunk, the NDJSON
   session, partial, final and error records, 404 and disabled codes
-  mapped to `MUSE_EUNSUPPORTED`, resets, the final-transcript deadline
+  mapped to `MUSE_EUNSUPPORTED`, audio held until the stream opens, the
+  native headers, the HTTP 500 seen live, resets, the final-transcript deadline
   and cancellation. For speak it covers the `audio/mpeg` check, a JSON
   error in a 200 response and the 4 MiB cap. It also covers the active
   voice, the voice chat metadata, and the WAV parser, header writer,
   downmix and resampler.
+- `test_voyager`: the Voyager session against an in-process WebSocket
+  server: handshake, first frame, buffering, segments, errors, timeouts.
 - `tests/cli/voice_e2e.sh`: `muse-cli` voice turns over real sockets
   against `mock_gw_server` and `mock_auth.py`, including the HTTPS TTS
   fallback and token refresh.
