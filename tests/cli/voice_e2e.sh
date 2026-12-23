@@ -1,31 +1,52 @@
 #!/bin/sh
 # End-to-end voice runs of muse-cli against local mocks (no network):
 # tests/cli/mock_gw_server (gateway + VM) and tests/cli/mock_auth.py (HTTPS
-# TTS fallback). Needs sox for the WAV fixtures.
+# TTS fallback) and tests/cli/mock_voyager.py. Needs python3.
 #   make cli mock-gw MBEDTLS=...   then   sh tests/cli/voice_e2e.sh
 set -u
 CLI=${CLI:-./examples/cli/muse-cli}
+[ -x "$CLI" ] || { echo "build muse-cli first (make cli mock-gw)"; exit 1; }
 GW=./tests/cli/mock_gw_server
 D=$(mktemp -d "${TMPDIR:-/tmp}/muse-voice.XXXXXX")
-trap 'rm -rf "$D"; kill $AUTH_PID 2>/dev/null' EXIT
+trap 'rm -rf "$D"; kill $GW_PIDS $AUTH_PID $VOY_PID 2>/dev/null' EXIT
+GW_PIDS=
 AUTH_PID=
+VOY_PID=
 fail=0
 port=$((20000 + $$ % 20000))
 
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 
-gw() { # start the mock gateway on a fresh port: gw [nospeak]
+tone() { # tone RATE CHANNELS BITS SECONDS FILE: a WAV, or raw if *.raw
+    python3 -c '
+import math, sys, wave
+rate, ch, bits, sec, path = sys.argv[1:]
+rate, ch, w = int(rate), int(ch), int(bits) // 8
+d = b"".join(int(math.sin(i * 0.1) * 0.5 * 2 ** (8 * w - 1))
+             .to_bytes(w, "little", signed=True) * ch
+             for i in range(int(rate * float(sec))))
+if path.endswith(".raw"):
+    open(path, "wb").write(d)
+else:
+    f = wave.open(path, "wb")
+    f.setparams((ch, w, rate, 0, "NONE", "")); f.writeframes(d); f.close()
+' "$@"
+}
+
+gw() { # start the mock gateway on a fresh port: gw [MODE]
     port=$((port + 1))
     "$GW" "$port" "$@" 2>"$D/gw.log" &
+    GW_PIDS="$GW_PIDS $!"
     sleep 0.3
     MUSE_GATEWAY_URL=ws://127.0.0.1:$port/v1/noise
     export MUSE_GATEWAY_URL
 }
 
 export MUSE_VM_ID=vm MUSE_GATEWAY_TOKEN=t MUSE_TOKEN_FILE="$D/none"
-sox -n -r 44100 -c 2 -b 16 "$D/in.wav" synth 1.5 sine 440
-sox -n -r 16000 -c 1 -b 24 "$D/in24.wav" synth 0.5 sine 300
+tone 44100 2 16 1.5 "$D/in.wav"
+tone 16000 1 24 0.5 "$D/in24.wav"
+tone 24000 1 16 0.25 "$D/in.raw"
 
 gw
 if "$CLI" -f -o "$D/r.mp3" voice "$D/in.wav" >"$D/out" 2>&1 &&
@@ -47,8 +68,7 @@ else bad "dictate wav"; cat "$D/out"; fi
 sleep 0.2
 
 gw
-if sox -n -t raw -r 24000 -e signed -b 16 -c 1 - synth 0.25 sine 300 |
-   "$CLI" -f dictate - >"$D/out" 2>&1 && grep -q "^heard 6000 samples" "$D/out"
+if cat "$D/in.raw" | "$CLI" -f dictate - >"$D/out" 2>&1 && grep -q "^heard 6000 samples" "$D/out"
 then ok "dictate: raw s16le on stdin"
 else bad "dictate raw"; cat "$D/out"; fi
 sleep 0.2
@@ -94,7 +114,58 @@ if "$CLI" -f -t "$D/sess" -o "$D/f.mp3" voice "$D/in.wav" >"$D/out" 2>&1 &&
 else bad "voice fallback"; cat "$D/out" "$D/gw.log"; fi
 sleep 0.2
 
-if grep -q "ABRA-T\|R-T\|GW-T" "$D/out"; then bad "tokens printed"
+# ---- the live dictation failure: HTTP 500 from the VM's speech service ----
+export MUSE_VOYAGER_URL=ws://127.0.0.1:$((port + 200))/voyager/v1/asr/duplex
+python3 tests/cli/mock_voyager.py $((port + 200)) "$D/voy.log" &
+VOY_PID=$!
+sleep 0.5
+E500="VM dictation failed: server error (HTTP 500) \[internal_error\]: streaming asr upstream closed the session"
+cp "$D/out" "$D/all"
+
+gw asr500web
+if cat "$D/in.raw" | "$CLI" -v -f dictate - >"$D/out" 2>&1 &&
+   grep -q "$E500" "$D/out" && grep -q "^heard 6000 samples" "$D/out" &&
+   [ "$(grep -c "mock: POST /api/voice/dictation" "$D/gw.log")" = 2 ]; then
+    ok "dictate: 500 -> retry with native headers, raw stdin replayed"
+else bad "native header retry"; cat "$D/out" "$D/gw.log"; fi
+cat "$D/out" >>"$D/all"; sleep 0.2
+
+gw asr500
+if "$CLI" -v -f -t "$D/sess" -o "$D/v.mp3" voice "$D/in.wav" >"$D/out" 2>&1 &&
+   [ "$(grep -c "$E500" "$D/out")" = 2 ] &&
+   grep -q "you: voyager 36000 samples" "$D/out" &&
+   grep -q '"thread_is_dictation_used":true' "$D/gw.log" &&
+   grep -q '"audioEncoding": "PCM_24KHZ", "authorization": "ok", "mode": "PUSH_TO_TALK", "model": "prod_hatch_macos"' "$D/voy.log" &&
+   head -c 3 "$D/v.mp3" | grep -q ID3; then
+    ok "voice turn: VM 500 twice -> Voyager -> reply -> MP3"
+else bad "voyager fallback"; cat "$D/out" "$D/gw.log" "$D/voy.log"; fi
+cat "$D/out" >>"$D/all"; sleep 0.2
+
+gw asr500
+if MUSE_DICTATION=voyager "$CLI" -t "$D/sess" dictate "$D/in24.wav" >"$D/out" 2>&1 &&
+   grep -q "^voyager 1199[89] samples" "$D/out" &&
+   ! grep -q "voice/dictation" "$D/gw.log" && grep -q "closed 1000" "$D/voy.log"; then
+    ok "dictate: MUSE_DICTATION=voyager skips the VM (real-time pace)"
+else bad "voyager only"; cat "$D/out" "$D/gw.log"; fi
+cat "$D/out" >>"$D/all"; sleep 0.2
+
+gw asr500
+if MUSE_DICTATION=vm MUSE_DICTATION_HEADERS=web "$CLI" -f -t "$D/sess" dictate "$D/in.wav" >"$D/out" 2>&1
+then bad "vm only"
+elif grep -q "$E500" "$D/out" && ! grep -qi "voyager\|trying" "$D/out" &&
+     [ "$(grep -c "mock: POST /api/voice/dictation" "$D/gw.log")" = 1 ]; then
+    ok "dictate: MUSE_DICTATION=vm with web headers, one attempt"
+else bad "vm only output"; cat "$D/out" "$D/gw.log"; fi
+cat "$D/out" >>"$D/all"; sleep 0.2
+
+gw asr500
+if "$CLI" -f dictate "$D/in.wav" >"$D/out" 2>&1; then bad "no session"
+elif grep -q "no Voyager fallback without a session" "$D/out"; then
+    ok "dictate: 500 without a session says why there is no fallback"
+else bad "no session output"; cat "$D/out"; fi
+cat "$D/out" >>"$D/all"
+
+if grep -q "ABRA-T\|R-T\|GW-T" "$D/all"; then bad "tokens printed"
 else ok "no tokens in CLI output"; fi
 
 [ $fail = 0 ] && echo "all voice e2e runs passed"

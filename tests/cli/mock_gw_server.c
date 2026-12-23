@@ -2,7 +2,7 @@
  * plain TCP socket, for driving muse-cli end to end without a real VM.
  * POSIX test tool, not part of the library.
  *
- *   mock_gw_server PORT [nospeak]
+ *   mock_gw_server PORT [nospeak | asr500 | asr500web]
  *   MUSE_GATEWAY_URL=ws://127.0.0.1:PORT/v1/noise MUSE_VM_ID=vm \
  *   MUSE_GATEWAY_TOKEN=t muse-cli voice in.wav
  *
@@ -10,7 +10,9 @@
  * /chat/subscribe, /chat/stream (reply "You said: <first 40 bytes>"),
  * /api/voice/dictation (final "heard N samples"), /api/voice/speak
  * ("ID3" + the request body; 404 not_found with "nospeak"),
- * /api/voice/active-voice. Requests are logged to stderr. */
+ * /api/voice/active-voice. "asr500" refuses dictation with the HTTP 500
+ * seen on a live VM; "asr500web" does so unless the request carries the
+ * native client's headers. Requests are logged to stderr. */
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -23,7 +25,7 @@
 
 #include "../mock_gw.h"
 
-static int nospeak;
+static int nospeak, asr500; /* asr500: 1 always, 2 without native headers */
 static char said[64];
 
 static void handler(mock_gw *m, mock_req *r, int ev)
@@ -31,7 +33,14 @@ static void handler(mock_gw *m, mock_req *r, int ev)
     if (ev == 0)
         fprintf(stderr, "mock: %s %s\n", r->verb, r->path);
     if (strncmp(r->path, "/api/voice/dictation", 20) == 0) {
-        if (ev == 0) {
+        if (ev == 0 && (asr500 == 1 || (asr500 == 2 &&
+             (!strstr(r->headers, "Authorization: Bearer ") ||
+              !strstr(r->headers, "x-app-id: 1181158755084833\n"))))) {
+            static const char b[] = "{\"ok\":false,\"error\":{\"code\":"
+                "\"internal_error\",\"message\":\"streaming asr upstream"
+                " closed the session\"}}";
+            mock_response(m, r->stream, 500, b, sizeof b - 1, 1);
+        } else if (ev == 0) {
             static const char s[] = "{\"type\":\"session\",\"session_id\":"
                                     "\"ds1\",\"request_id\":\"rq1\"}\n";
             mock_response_ct(m, r->stream, 200, "application/x-ndjson", s,
@@ -109,6 +118,8 @@ int main(int argc, char **argv)
     if (argc < 2)
         return 2;
     nospeak = argc > 2 && strcmp(argv[2], "nospeak") == 0;
+    asr500 = argc <= 2 ? 0 : strcmp(argv[2], "asr500") == 0 ? 1
+                           : strcmp(argv[2], "asr500web") == 0 ? 2 : 0;
     ls = socket(AF_INET, SOCK_STREAM, 0);
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     memset(&sa, 0, sizeof sa);

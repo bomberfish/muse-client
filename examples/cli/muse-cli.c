@@ -25,6 +25,14 @@
  * session's access token), vm or https (speak then needs no VM);
  * MUSE_VOICE_ID (default: the VM's active voice); MUSE_OUTPUT_MODALITY
  * (default "voice"; empty to omit it from the voice turn's message).
+ * MUSE_DICTATION = auto (default), vm or voyager: where speech is
+ * recognised. auto asks the VM and, if that fails, a standard VM's audio
+ * goes to Voyager, Meta's shared speech service, as in the official apps
+ * (needs a session). A confidential VM's audio never leaves the VM.
+ * MUSE_DICTATION_HEADERS = auto (default), web or native: headers of the
+ * VM request; auto retries a server error once with the native ones.
+ * MUSE_VOYAGER_URL, MUSE_VOYAGER_MODEL, MUSE_VOYAGER_MODE override
+ * Voyager's defaults.
  *
  * Session file (FILE): -t, else $MUSE_TOKEN_FILE, else
  * $HOME/.config/muse-cli/session. It holds the refresh and access tokens
@@ -53,6 +61,7 @@
 #include "muse/muse_auth.h"
 #include "muse/muse_json.h"
 #include "muse/muse_voice.h"
+#include "muse/muse_voyager.h"
 #include "muse/muse_audio.h"
 #include "muse_posix.h"
 
@@ -60,6 +69,10 @@
 #define VOICE_IN_MAX     (256UL * 1024 * 1024) /* WAV file size limit */
 #define REPLY_TEXT_MAX   (64UL * 1024)         /* reply text to speak */
 #define CHUNK_SAMPLES    4096                  /* as the reference */
+#define REPLAY_LEAD_MS   11000.0 /* recorded audio sent ahead of real time
+                                    on a retry: the reference pre-buffer */
+#define DICTATE_WAIT_MS  60000.0 /* end of audio to result, overall; the
+                                    library's own timeouts are shorter */
 
 enum { M_SEND, M_LISTEN, M_HISTORY, M_DICTATE, M_SPEAK, M_VOICE };
 
@@ -771,6 +784,8 @@ static void vreport(const app *a, const char *what)
 typedef struct {
     short *pcm;        /* WAV: mono 24 kHz samples */
     size_t n, pos;
+    size_t cap;        /* raw: allocated samples (all are kept, so that a
+                          failed attempt can be repeated) */
     int raw;           /* streaming raw stdin */
     unsigned char carry[2];
     size_t carry_n;
@@ -884,7 +899,8 @@ static int src_open(const char *path, audio_src *src, int verbose)
         } else {
             /* raw s16le: keep what was read */
             src->raw = 1;
-            src->pcm = (short *)malloc(2 * sizeof *src->pcm);
+            src->cap = 1 << 16;
+            src->pcm = (short *)malloc(src->cap * sizeof *src->pcm);
             if (!src->pcm)
                 return -1;
             src->n = k / 2;
@@ -964,10 +980,23 @@ static long src_read(audio_src *src, muse_client *c, short *out, size_t max)
         }
         k += (size_t)r;
     }
+    if (src->n + k / 2 > src->cap) {
+        short *np = src->cap * 2 * sizeof *np > VOICE_IN_MAX ? NULL
+                    : (short *)realloc(src->pcm, src->cap * 2 * sizeof *np);
+        if (!np) {
+            errno = ENOMEM;
+            return -1;
+        }
+        src->pcm = np;
+        src->cap *= 2;
+    }
     for (i = 0; i + 1 < k; i += 2) {
         int v = b[i] | (b[i + 1] << 8);
         out[i / 2] = (short)(v >= 32768 ? v - 65536 : v);
     }
+    memcpy(src->pcm + src->n, out, k / 2 * sizeof *out);
+    src->n += k / 2;
+    src->pos = src->n;
     src->carry_n = k & 1;
     if (src->carry_n)
         src->carry[0] = b[k - 1];
@@ -1002,34 +1031,47 @@ static void v_done(void *u, int err, int status, const char *code,
     vstore((app *)u, err, status, code, msg);
 }
 
-/* Stream the input to /api/voice/dictation; a->transcript on success. */
-static int run_dictation(app *a, audio_src *src)
+/* One recognition attempt: the VM, or Voyager when v is set. */
+typedef struct {
+    app *a;
+    muse_voyager *v;
+    long id;
+} dict_try;
+
+/* Wait for events; the gateway connection is kept alive either way. */
+static int try_poll(dict_try *d, long ms)
 {
-    muse_dictation_handlers dh;
+    int rc;
+    if (d->v && (rc = muse_voyager_poll(d->v, ms)) != MUSE_OK)
+        return rc;
+    return muse_poll(d->a->c, d->v ? 0 : ms);
+}
+
+static int try_write(dict_try *d, const short *s, size_t n)
+{
+    return d->v ? muse_voyager_write(d->v, s, n)
+                : muse_dictation_write(d->a->c, d->id, s, n);
+}
+
+static int try_finish(dict_try *d)
+{
+    return d->v ? muse_voyager_finish(d->v)
+                : muse_dictation_finish(d->a->c, d->id);
+}
+
+/* Stream the input to d; the outcome is in a->vdone, a->verr etc. Returns
+ * an error when the program cannot go on (input or gateway failure).
+ * lead_ms: how far recorded audio may run ahead of real time. */
+static int stream_audio(dict_try *d, audio_src *src, double lead_ms)
+{
+    app *a = d->a;
     short buf[CHUNK_SAMPLES];
-    double t0;
+    double t0 = mono_ms(), t1;
     unsigned long sent = 0;
-    long id, n;
+    long n;
     int rc;
 
-    memset(&dh, 0, sizeof dh);
-    dh.on_session = d_session;
-    dh.on_partial = d_partial;
-    dh.on_final = d_final;
-    dh.on_done = v_done;
-    vreset(a);
-    id = muse_dictation_start(a->c, 0, &dh, a);
-    if (id < 0) {
-        fprintf(stderr, "dictation failed: %s\n", muse_strerror((int)id));
-        return (int)id;
-    }
-    if (src->raw)
-        fprintf(stderr, "* listening (end the input or press Ctrl-C to"
-                        " finish)\n");
-    t0 = mono_ms();
-    while (!a->vdone) {
-        if (interrupted)
-            break;
+    while (!a->vdone && !interrupted) {
         n = src_read(src, a->c, buf, CHUNK_SAMPLES);
         if (n == -2) {
             fprintf(stderr, "connection lost\n");
@@ -1037,11 +1079,8 @@ static int run_dictation(app *a, audio_src *src)
         }
         if (n < 0) {
             fprintf(stderr, "reading audio failed: %s\n", strerror(errno));
-            muse_stream_cancel(a->c, id);
             return MUSE_EIO;
         }
-        if (n == 0 && interrupted)
-            break;
         if (n == 0) {
             if (src->raw && !src->eof)
                 continue; /* poll interrupted without data */
@@ -1049,11 +1088,11 @@ static int run_dictation(app *a, audio_src *src)
         }
         /* real-time pace, like a microphone */
         for (;;) {
-            double due = t0 + (double)(sent + (unsigned long)n) * 1000.0 /
-                              (double)MUSE_DICTATION_RATE;
+            double due = t0 - lead_ms + (double)(sent + (unsigned long)n) *
+                              1000.0 / (double)MUSE_DICTATION_RATE;
             double now = mono_ms();
             long wait = a->fast || now >= due ? 0 : (long)(due - now) + 1;
-            rc = muse_poll(a->c, wait);
+            rc = try_poll(d, wait);
             if (rc != MUSE_OK) {
                 fprintf(stderr, "connection lost: %s\n", muse_strerror(rc));
                 return rc;
@@ -1063,35 +1102,197 @@ static int run_dictation(app *a, audio_src *src)
         }
         if (a->vdone)
             break;
-        rc = muse_dictation_write(a->c, id, buf, (size_t)n);
+        rc = try_write(d, buf, (size_t)n);
         if (rc != MUSE_OK && !a->vdone) {
             fprintf(stderr, "sending audio failed: %s\n", muse_strerror(rc));
-            muse_stream_cancel(a->c, id);
             return rc;
         }
         sent += (unsigned long)n;
     }
     if (interrupted) {
         interrupted = 0; /* Ctrl-C while recording: end of audio */
+        src->eof = 1;    /* also for a repeated attempt */
         fputs("\n", stderr);
     }
     if (a->verbose)
-        fprintf(stderr, "* sent %.1f s of audio\n",
+        fprintf(stderr, "* %.1f s of audio read for this attempt\n",
                 (double)sent / (double)MUSE_DICTATION_RATE);
-    if (!a->vdone && (rc = muse_dictation_finish(a->c, id)) != MUSE_OK &&
-        !a->vdone) {
+    if (!a->vdone && (rc = try_finish(d)) != MUSE_OK && !a->vdone) {
         fprintf(stderr, "dictation failed: %s\n", muse_strerror(rc));
         return rc;
     }
-    rc = wait_for(a, &a->vdone, 30000);
-    if (rc != MUSE_OK) {
-        if (!a->vdone)
-            muse_stream_cancel(a->c, id);
-        return rc;
+    t1 = mono_ms() + DICTATE_WAIT_MS;
+    while (!a->vdone) {
+        if (interrupted)
+            return MUSE_ECANCELLED;
+        if (mono_ms() >= t1) {
+            fprintf(stderr, "timed out\n");
+            return MUSE_ETIMEOUT;
+        }
+        rc = try_poll(d, 200);
+        if (rc != MUSE_OK) {
+            fprintf(stderr, "connection lost: %s\n", muse_strerror(rc));
+            return rc;
+        }
     }
-    if (a->verr != MUSE_OK) {
-        vreport(a, "dictation");
-        return a->verr;
+    return MUSE_OK;
+}
+
+static const muse_dictation_handlers DICT_HANDLERS = {
+    d_session, d_partial, d_final, v_done
+};
+
+/* bearer: send the native client's headers with this gateway token. */
+static int dictate_vm(app *a, audio_src *src, const char *bearer, double lead)
+{
+    muse_dictation_opts o;
+    dict_try d;
+    int rc;
+
+    memset(&o, 0, sizeof o);
+    if (bearer) {
+        o.app_id = MUSE_DICTATION_NATIVE_APP_ID;
+        o.bearer = bearer;
+    }
+    d.a = a;
+    d.v = NULL;
+    vreset(a);
+    if (a->verbose)
+        fprintf(stderr, "* dictation: VM, %s headers\n",
+                bearer ? "native" : "web");
+    d.id = muse_dictation_start_opts(a->c, &o, &DICT_HANDLERS, a);
+    if (d.id < 0) {
+        fprintf(stderr, "dictation failed: %s\n", muse_strerror((int)d.id));
+        return (int)d.id;
+    }
+    rc = stream_audio(&d, src, lead);
+    if (!a->vdone)
+        muse_stream_cancel(a->c, d.id);
+    return rc;
+}
+
+/* Voyager with the session's access token, on its own TLS connection. */
+static int dictate_voyager(app *a, const muse_platform *pf, const session *s,
+                           audio_src *src, double lead)
+{
+    muse_voyager_config vc;
+    muse_posix_tls *t2;
+    dict_try d;
+    int rc;
+
+    if (muse_posix_tls_new(NULL, 10000, &t2) != MUSE_OK)
+        return MUSE_EIO;
+    memset(&vc, 0, sizeof vc);
+    vc.platform = *pf;
+    muse_posix_tls_transport(t2, &vc.transport);
+    vc.access_token = s->access;
+    vc.url = getenv("MUSE_VOYAGER_URL");
+    vc.model = getenv("MUSE_VOYAGER_MODEL");
+    vc.mode = getenv("MUSE_VOYAGER_MODE");
+    vc.user_agent = getenv("MUSE_USER_AGENT");
+    d.a = a;
+    d.id = 0;
+    vreset(a);
+    if (a->verbose)
+        fprintf(stderr, "* dictation: Voyager\n");
+    rc = muse_voyager_open(&vc, &DICT_HANDLERS, a, &d.v);
+    if (rc != MUSE_OK) {
+        fprintf(stderr, "Voyager connection failed: %s", muse_strerror(rc));
+        if (muse_posix_tls_error(t2)[0])
+            fprintf(stderr, " [%s]", muse_posix_tls_error(t2));
+        fputc('\n', stderr);
+    } else {
+        rc = stream_audio(&d, src, lead);
+        muse_voyager_free(d.v);
+    }
+    muse_posix_tls_free(t2);
+    return rc;
+}
+
+/* A choice from the environment: its index in names, 0 if unset, -1 if
+ * unknown. */
+static int env_choice(const char *var, const char *const names[3])
+{
+    const char *v = getenv(var);
+    int i;
+    if (!v || !v[0])
+        return 0;
+    for (i = 0; i < 3; i++)
+        if (strcmp(v, names[i]) == 0)
+            return i;
+    fprintf(stderr, "%s must be %s, %s or %s\n", var, names[0], names[1],
+            names[2]);
+    return -1;
+}
+
+/* Speech to text; a->transcript on success. */
+static int run_dictation(app *a, const muse_platform *pf, const session *s,
+                         const char *gw_token, audio_src *src)
+{
+    static const char *const WHERE[3] = { "auto", "vm", "voyager" };
+    static const char *const HDRS[3] = { "auto", "web", "native" };
+    int where = env_choice("MUSE_DICTATION", WHERE);
+    int hdrs = env_choice("MUSE_DICTATION_HEADERS", HDRS);
+    int standard = muse_vm_kind(a->c) == MUSE_VM_STANDARD;
+    double lead = 0.0;
+    int rc;
+
+    if (where < 0 || hdrs < 0)
+        return MUSE_EARG;
+    if (where == 2 && !standard) {
+        fprintf(stderr, "a confidential VM's audio is not sent to Voyager\n");
+        return MUSE_EARG;
+    }
+    if (where == 2 && !s->access) {
+        fprintf(stderr, "Voyager needs a session: run 'muse-cli login'\n");
+        return MUSE_EAUTH;
+    }
+    if (src->raw)
+        fprintf(stderr, "* listening (end the input or press Ctrl-C to"
+                        " finish)\n");
+    if (where != 2) {
+        rc = dictate_vm(a, src, hdrs == 2 ? gw_token : NULL, lead);
+        if (rc != MUSE_OK)
+            return rc;
+        if (a->verr != MUSE_OK)
+            vreport(a, "VM dictation");
+        if (hdrs == 0 && a->verr == MUSE_EREMOTE) {
+            fprintf(stderr, "* trying again with the native client's"
+                            " headers\n");
+            src->pos = 0;
+            lead = REPLAY_LEAD_MS;
+            rc = dictate_vm(a, src, gw_token, lead);
+            if (rc != MUSE_OK)
+                return rc;
+            if (a->verr != MUSE_OK)
+                vreport(a, "VM dictation");
+        }
+        if (a->verr != MUSE_OK) {
+            if (where == 1 || a->verr == MUSE_ECANCELLED ||
+                muse_state(a->c) != MUSE_STATE_READY)
+                return a->verr;
+            if (!standard || !s->access) {
+                fprintf(stderr, standard
+                        ? "no Voyager fallback without a session: run"
+                          " 'muse-cli login'\n"
+                        : "no Voyager fallback for a confidential VM\n");
+                return a->verr;
+            }
+            fprintf(stderr, "* falling back to Voyager\n");
+        }
+    }
+    if (where == 2 || a->verr != MUSE_OK) {
+        if (where != 2) {
+            src->pos = 0;
+            lead = REPLAY_LEAD_MS;
+        }
+        rc = dictate_voyager(a, pf, s, src, lead);
+        if (rc != MUSE_OK)
+            return rc;
+        if (a->verr != MUSE_OK) {
+            vreport(a, "Voyager dictation");
+            return a->verr;
+        }
     }
     if (!a->transcript || !a->transcript[0]) {
         fprintf(stderr, "dictation: no speech recognised\n");
@@ -1286,6 +1487,8 @@ static int usage(void)
             " IN.wav|-\n"
             "voice: IN is WAV, or raw s16le 24 kHz mono on stdin; -f sends"
             " audio faster than real time;\n"
+            "       MUSE_DICTATION=auto|vm|voyager,"
+            " MUSE_DICTATION_HEADERS=auto|web|native,\n"
             "       MUSE_TTS=auto|vm|https, MUSE_OUTPUT_MODALITY"
             " (default voice)\n"
             "session file: -t FILE, $MUSE_TOKEN_FILE or"
@@ -1440,8 +1643,8 @@ int main(int argc, char **argv)
             goto out;
         }
     }
-    /* speak/voice keep the session for the HTTPS TTS fallback */
-    if (a.mode != M_SPEAK && a.mode != M_VOICE)
+    /* the voice commands keep the session for Voyager and HTTPS TTS */
+    if (a.mode != M_SPEAK && a.mode != M_VOICE && a.mode != M_DICTATE)
         session_clear(&sess);
     muse_posix_tls_transport(tls, &cfg.transport);
     cfg.get_credentials = get_creds;
@@ -1479,7 +1682,7 @@ int main(int argc, char **argv)
                                                           : "standard");
 
     if (a.mode == M_DICTATE || a.mode == M_VOICE) {
-        rc = run_dictation(&a, &src);
+        rc = run_dictation(&a, &pf, &sess, cr.gateway_token, &src);
         if (rc != MUSE_OK)
             goto out;
         if (a.mode == M_DICTATE) {
