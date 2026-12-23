@@ -15,7 +15,7 @@ CORE_OBJS = src/core/mu_sha256.o src/core/mu_sha1.o src/core/mu_aesgcm.o \
             src/core/mu_util.o \
             src/core/mu_pb.o src/core/mu_proto.o src/core/mu_json.o \
             src/core/mu_ws.o src/core/mu_client.o src/core/mu_chat.o \
-            src/core/mu_voice.o src/core/mu_audio.o \
+            src/core/mu_voice.o src/core/mu_voyager.o src/core/mu_audio.o \
             src/core/mu_http.o src/core/mu_auth.o
 
 LIB = libmuse.a
@@ -56,8 +56,12 @@ tests/test_voice: tests/test_voice.c tests/mock_gw.c tests/mock_gw.h $(CORE_OBJS
 tests/test_auth: tests/test_auth.c $(CORE_OBJS)
 	$(CC) $(ALLCFLAGS) -o $@ tests/test_auth.c $(CORE_OBJS)
 
+tests/test_voyager: tests/test_voyager.c $(CORE_OBJS)
+	$(CC) $(ALLCFLAGS) -o $@ tests/test_voyager.c $(CORE_OBJS)
+
 TESTS = tests/test_crypto tests/test_noise tests/test_proto tests/test_json \
-        tests/test_ws tests/test_client tests/test_auth tests/test_voice
+        tests/test_ws tests/test_client tests/test_auth tests/test_voice \
+        tests/test_voyager
 
 check: $(TESTS)
 	./tests/test_crypto
@@ -68,6 +72,7 @@ check: $(TESTS)
 	./tests/test_client
 	./tests/test_auth
 	./tests/test_voice
+	./tests/test_voyager
 
 # ---- optional POSIX backend + CLI example (needs mbedTLS 4.x) ----------
 # Not part of the portable core: C99 + POSIX, links mbedTLS.
@@ -161,7 +166,7 @@ WASM_CORE = $(CORE_OBJS:.o=.c) backends/wasm/muse_wasm.c
 WASM_LIBS = backends/wasm/library_muse.js
 WASM_HDRS = include/muse/muse.h include/muse/muse_auth.h \
     include/muse/muse_json.h include/muse/muse_voice.h \
-    include/muse/muse_audio.h
+    include/muse/muse_audio.h include/muse/muse_voyager.h
 WASM_FLAGS = $(STD) $(WARN) -Werror -O2 -Iinclude -Ibackends/wasm \
     --js-library backends/wasm/library_muse.js \
     -sASYNCIFY -sASYNCIFY_STACK_SIZE=65536 -sSTACK_SIZE=262144 \

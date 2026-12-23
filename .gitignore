@@ -17,6 +17,7 @@ docs/STATUS.md
 STATUS.md
 tests/test_auth
 tests/test_voice
+tests/test_voyager
 tests/cli/mock_gw_server
 *.exe
 # emcc output and the user-supplied libcurl.js copy (LGPL, not vendored)
