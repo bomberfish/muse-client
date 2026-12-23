@@ -67,6 +67,7 @@ static int g_mode;
 #define M_DICT_SILENT   6 /* head, then nothing */
 #define M_DICT_LATE     7 /* no head until the test sends it */
 #define M_DICT_500      8 /* the live failure: 500 + error envelope */
+#define M_DICT_502      9 /* error body that is not JSON */
 #define M_SPEAK_OK      10
 #define M_SPEAK_JSON    11 /* 200 application/json error envelope */
 #define M_SPEAK_DISABLED 12 /* 403 {"error":{"code":"tts_unavailable"}} */
@@ -88,6 +89,9 @@ static void server(mock_gw *m, mock_req *r, int ev)
                     "\"internal_error\",\"message\":\"streaming asr upstream"
                     " closed the session\"}}";
                 mock_response(m, r->stream, 500, b, sizeof b - 1, 1);
+            } else if (g_mode == M_DICT_502) {
+                static const char b[] = "<h1>Bad\r\n  gateway</h1>\n";
+                mock_response(m, r->stream, 502, b, sizeof b - 1, 1);
             } else if (g_mode != M_DICT_LATE) {
                 static const char s[] = "{\"type\":\"session\",\"session_id\":"
                     "\"ds1\",\"request_id\":\"rq1\"}\n";
@@ -285,6 +289,8 @@ static void test_dictation(void)
     T("dictation path", r && strcmp(r->path,
       "/api/voice/dictation?sample_rate_hz=24000") == 0 &&
       strcmp(r->verb, "POST") == 0);
+    T("web headers by default", r && !strstr(r->headers, "Authorization") &&
+      strstr(r->headers, "x-app-id: endo-macos\n"));
     T("dictation headers", r && strstr(r->headers, "Accept: application/x-ndjson\n") &&
       !strstr(r->headers, "Content-Type") && strstr(r->headers, "x-request-id: "));
     T("pcm s16le body", r && r->body.len == 6000 && r->body.p[0] == 0x00 &&
@@ -477,6 +483,49 @@ static void test_dictation_hold(void)
       d.status == 500 && strcmp(d.code, "internal_error") == 0 &&
       strcmp(d.msg, "streaming asr upstream closed the session") == 0);
     T("500: no audio uploaded", r && r->body.len == 0);
+    muse_client_free(c);
+    mock_free(&m);
+}
+
+/* Native client headers, and error bodies that are not JSON. */
+static void test_dictation_opts(void)
+{
+    muse_dictation_handlers h;
+    muse_dictation_opts o;
+    mock_gw m;
+    muse_client *c;
+    dsink d;
+    mock_req *r;
+    long id;
+
+    g_mode = M_DICT_502;
+    c = ready(&m);
+    memset(&h, 0, sizeof h);
+    h.on_done = v_done;
+    memset(&d, 0, sizeof d);
+    memset(&o, 0, sizeof o);
+    o.sample_rate_hz = 16000;
+    o.app_id = MUSE_DICTATION_NATIVE_APP_ID;
+    o.bearer = "gw-token";
+    id = muse_dictation_start_opts(c, &o, &h, &d);
+    T("opts: start", id > 0);
+    pump(c, 3);
+    r = mock_find(&m, "/api/voice/dictation");
+    T("opts: rate", r && strstr(r->path, "sample_rate_hz=16000") != NULL);
+    T("opts: native headers", r &&
+      strstr(r->headers, "x-app-id: 1181158755084833\n") &&
+      strstr(r->headers, "Authorization: Bearer gw-token\n") &&
+      !strstr(r->headers, "endo-macos"));
+    T("error text body kept", d.done == 1 && d.err == MUSE_EREMOTE &&
+      d.status == 502 && !d.code[0] &&
+      strcmp(d.msg, "<h1>Bad gateway</h1>") == 0);
+    o.bearer = "a\r\nb";
+    T("opts: bad bearer", muse_dictation_start_opts(c, &o, &h, &d) ==
+      MUSE_EARG);
+    o.bearer = NULL;
+    o.app_id = "";
+    T("opts: bad app id", muse_dictation_start_opts(c, &o, &h, &d) ==
+      MUSE_EARG);
     muse_client_free(c);
     mock_free(&m);
 }
@@ -797,6 +846,7 @@ int main(void)
 {
     test_dictation();
     test_dictation_hold();
+    test_dictation_opts();
     test_speak();
     test_misc();
     test_audio();

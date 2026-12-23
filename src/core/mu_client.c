@@ -1415,7 +1415,7 @@ long mu_start(muse_client *c, const char *verb, const char *path,
     mu_buf u;
     const char *ct;
     size_t nh = 0, i;
-    int has_rid = 0, rc, inl;
+    int has_rid = 0, has_app = 0, rc, inl;
     long tmo;
 
     if (out)
@@ -1438,6 +1438,8 @@ long mu_start(muse_client *c, const char *verb, const char *path,
             return MUSE_EARG;
         if (hdr_is(o->headers[i].key, "x-request-id"))
             has_rid = 1;
+        if (hdr_is(o->headers[i].key, "x-app-id"))
+            has_app = 1;
     }
     s = (mu_stream *)mu_malloc(&c->alloc, sizeof *s);
     if (!s)
@@ -1489,8 +1491,10 @@ long mu_start(muse_client *c, const char *verb, const char *path,
         hd[nh].k = "x-request-id";
         hd[nh++].v = rid;
     }
-    hd[nh].k = "x-app-id";
-    hd[nh++].v = c->cfg.app_id;
+    if (!has_app) {
+        hd[nh].k = "x-app-id";
+        hd[nh++].v = c->cfg.app_id;
+    }
     hd[nh].k = "Accept-Language";
     hd[nh++].v = c->cfg.accept_language;
     for (i = 0; i < o->n_headers; i++) {

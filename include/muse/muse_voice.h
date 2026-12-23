@@ -49,7 +49,8 @@ extern "C" {
  *            transport errors as for muse_stream_handlers.on_done.
  *   status   HTTP status of the response, 0 if none arrived.
  *   code     server error code, or NULL.
- *   message  server error message, or NULL. */
+ *   message  server error message, or NULL. For an error body that is not
+ *            a known JSON envelope, the start of the body itself. */
 typedef void (*muse_voice_done_fn)(void *user, int err, int status,
                                    const char *code, const char *message);
 
@@ -72,6 +73,24 @@ typedef struct muse_dictation_handlers {
  * Returns the stream id or a negative error. */
 long muse_dictation_start(muse_client *c, unsigned long sample_rate_hz,
                           const muse_dictation_handlers *h, void *user);
+
+/* x-app-id the native Mac client puts on its dictation requests. */
+#define MUSE_DICTATION_NATIVE_APP_ID "1181158755084833"
+
+/* Zero the struct before filling it in. The reference clients differ in
+ * the request headers: the web client sends only the usual ones (the
+ * default here), the native one adds the two below (docs/VOICE.md 2). */
+typedef struct muse_dictation_opts {
+    unsigned long sample_rate_hz; /* 0: MUSE_DICTATION_RATE */
+    const char *app_id;  /* x-app-id for this request; NULL: the client's */
+    const char *bearer;  /* "Authorization: Bearer <bearer>", inside the
+                            Noise channel; the native client sends the VM
+                            gateway token. NULL: no header. Not kept. */
+} muse_dictation_opts;
+
+/* As muse_dictation_start, with options. opts may be NULL. */
+long muse_dictation_start_opts(muse_client *c, const muse_dictation_opts *opts,
+                               const muse_dictation_handlers *h, void *user);
 
 /* Send n mono samples (encoded as signed 16-bit little endian on the
  * wire). May be called from callbacks. After on_done it fails with

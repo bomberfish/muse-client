@@ -278,7 +278,8 @@ typedef struct muse_request_opts {
     long timeout_ms;     /* inactivity timeout. 0: config default;
                             negative: none. For NDJSON it only covers the
                             wait for the response head */
-    const muse_header *headers; /* extra headers */
+    const muse_header *headers; /* extra headers; x-request-id and x-app-id
+                                   replace the default ones */
     size_t n_headers;
     const char *content_type;   /* NULL: "application/json" unless the
                                    verb is GET (as the reference client

@@ -65,6 +65,25 @@ static void err_fields(const char *json, size_t n, verr *e)
         copy_str(&v, e->message, sizeof e->message);
 }
 
+/* A failed response's body: the envelope fields, else the text itself, so
+ * that an unexpected error body is never lost. */
+static void err_body(const unsigned char *d, size_t n, verr *e)
+{
+    size_t i, k = 0;
+    err_fields((const char *)d, n, e);
+    if (e->code[0] || e->message[0])
+        return;
+    for (i = 0; i < n && k + 1 < sizeof e->message; i++) {
+        if (d[i] > 0x20 && d[i] != 0x7f)
+            e->message[k++] = (char)d[i];
+        else if (k && e->message[k - 1] != ' ')
+            e->message[k++] = ' ';
+    }
+    while (k && e->message[k - 1] == ' ')
+        k--;
+    e->message[k] = '\0';
+}
+
 /* Codes that make the reference client treat the feature as switched off
  * for the gateway. */
 static int disabled_code(const char *code)
@@ -275,7 +294,7 @@ static void dict_body(void *user, long id, const unsigned char *d, size_t n)
     dict_ctx *x = (dict_ctx *)s->aux;
     (void)id;
     if (s->status >= 300 || s->status < 200)
-        err_fields((const char *)d, n, &x->e);
+        err_body(d, n, &x->e);
 }
 
 static void dict_done(void *user, long id, int err)
@@ -299,16 +318,41 @@ static void dict_done(void *user, long id, int err)
 long muse_dictation_start(muse_client *c, unsigned long rate,
                           const muse_dictation_handlers *h, void *user)
 {
+    muse_dictation_opts o;
+    memset(&o, 0, sizeof o);
+    o.sample_rate_hz = rate;
+    return muse_dictation_start_opts(c, &o, h, user);
+}
+
+/* Usable as a header value: not empty, no control characters. */
+static int header_ok(const char *s)
+{
+    if (!*s)
+        return 0;
+    for (; *s; s++)
+        if ((unsigned char)*s < 0x20 || *s == 0x7f)
+            return 0;
+    return 1;
+}
+
+long muse_dictation_start_opts(muse_client *c, const muse_dictation_opts *opts,
+                               const muse_dictation_handlers *h, void *user)
+{
     muse_stream_handlers sh;
     muse_request_opts o;
-    muse_header hd[1];
+    muse_header hd[3];
     dict_ctx *x;
     mu_stream *s;
-    mu_buf p;
+    mu_buf p, auth;
+    unsigned long rate;
     long id;
 
     if (!c || !h)
         return MUSE_EARG;
+    if (opts && ((opts->app_id && !header_ok(opts->app_id)) ||
+                 (opts->bearer && !header_ok(opts->bearer))))
+        return MUSE_EARG;
+    rate = opts ? opts->sample_rate_hz : 0;
     if (!rate)
         rate = MUSE_DICTATION_RATE;
     if (rate < 8000UL || rate > 192000UL)
@@ -326,8 +370,15 @@ long muse_dictation_start(muse_client *c, unsigned long rate,
     mu_buf_puts(&p, "/api/voice/dictation?sample_rate_hz=");
     mu_buf_put_ulong(&p, rate);
     mu_buf_putc(&p, 0);
-    if (p.err) {
+    mu_buf_init(&auth, &c->alloc);
+    if (opts && opts->bearer) {
+        mu_buf_puts(&auth, "Bearer ");
+        mu_buf_puts(&auth, opts->bearer);
+        mu_buf_putc(&auth, 0);
+    }
+    if (p.err || auth.err) {
         mu_buf_free(&p);
+        mu_buf_wipe_free(&auth);
         mu_free(&c->alloc, x);
         return MUSE_ENOMEM;
     }
@@ -344,9 +395,18 @@ long muse_dictation_start(muse_client *c, unsigned long rate,
     o.content_type = ""; /* raw PCM; the reference sends no content type */
     o.headers = hd;
     o.n_headers = 1;
+    if (opts && opts->app_id) {
+        hd[o.n_headers].key = "x-app-id";
+        hd[o.n_headers++].value = opts->app_id;
+    }
+    if (auth.p) {
+        hd[o.n_headers].key = "Authorization";
+        hd[o.n_headers++].value = (const char *)auth.p;
+    }
     o.timeout_ms = DICT_OPEN_TIMEOUT_MS;
     id = mu_start(c, "POST", (const char *)p.p, NULL, 0, &o, &sh, NULL, &s);
     mu_buf_free(&p);
+    mu_buf_wipe_free(&auth);
     if (id < 0) {
         mu_free(&c->alloc, x);
         return id;
@@ -464,7 +524,7 @@ static void speak_body(void *user, long id, const unsigned char *d, size_t n)
     speak_ctx *x = (speak_ctx *)s->aux;
     (void)id;
     if (s->status < 200 || s->status >= 300) {
-        err_fields((const char *)d, n, &x->e);
+        err_body(d, n, &x->e);
         return;
     }
     if (!x->audio) {
